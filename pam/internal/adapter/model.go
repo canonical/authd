@@ -71,6 +71,10 @@ type uiModel struct {
 	sessionStartingForBroker string
 	userIsBoundToBroker      bool
 	currentSession           *sessionInfo
+	// pendingAuthModes holds the response until GDM acknowledges authModeSelection.
+	pendingAuthModes *authModesReceived
+	// authModesRequestID distinguishes mode requests within the same session.
+	authModesRequestID uint64
 
 	healthCheckCancel      func()
 	userSelectionModel     userSelectionModel
@@ -125,6 +129,11 @@ type SessionEnded struct{}
 // ChangeStage signals that the model requires a stage change.
 type ChangeStage struct {
 	Stage proto.Stage
+
+	// authModesSessionID requests a completion signal so local mode selection
+	// can wait until GDM acknowledges this stage change.
+	authModesSessionID string
+	authModesRequestID uint64
 }
 
 // StageChanged signals that the model just finished a stage change.
@@ -261,7 +270,7 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.canGoBack() {
 				return m, nil
 			}
-			return m, sendEvent(ChangeStage{m.previousStage()})
+			return m, sendEvent(ChangeStage{Stage: m.previousStage()})
 		}
 
 	case initHealthCheck:
@@ -322,6 +331,8 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case SessionStarted:
 		safeMessageDebug(msg)
 		m.sessionStartingForBroker = ""
+		m.pendingAuthModes = nil
+		m.authModeSelectionModel.Reset()
 		if m.clientType == Gdm {
 			m.gdmModel.pendingEchoAuthModeID = ""
 		}
@@ -357,15 +368,25 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ChangeStage:
 		safeMessageDebug(msg)
+		if msg.authModesSessionID != "" &&
+			!m.authModesRequestIsCurrent(msg.authModesSessionID, msg.authModesRequestID) {
+			log.Debugf(context.TODO(), "Ignoring stale GDM stage change for session %q, request %d",
+				msg.authModesSessionID, msg.authModesRequestID)
+			return m, nil
+		}
 		// If the user is bound to a broker, skip broker selection when navigating
 		// back (e.g. GDM sends StageChanged{brokerSelection} on back-navigation).
 		if msg.Stage == proto.Stage_brokerSelection && m.userIsBoundToBroker {
 			msg.Stage = proto.Stage_userSelection
 		}
-		return m, m.changeStage(msg.Stage)
+		return m, m.changeStage(msg)
 
 	case StageChanged:
 		safeMessageDebug(msg)
+		if msg.authModesSessionID != "" &&
+			!m.authModesRequestIsCurrent(msg.authModesSessionID, msg.authModesRequestID) {
+			return m, nil
+		}
 		if m.clientType == Gdm && msg.Stage == proto.Stage_challenge {
 			// GDM must enter the challenge stage before it receives the
 			// startAuthentication event. These commands are otherwise
@@ -382,7 +403,13 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		getModesCmd := getAuthenticationModes(m.client, m.currentSession.sessionID, m.authModeSelectionModel.SupportedUILayouts())
+		var requestID uint64
+		if m.clientType == Gdm {
+			m.authModesRequestID++
+			requestID = m.authModesRequestID
+		}
+		getModesCmd := getAuthenticationModes(m.client, m.currentSession.sessionID,
+			m.authModeSelectionModel.SupportedUILayouts(), requestID)
 
 		// For InteractiveTerminal, skip the authModeSelection stage entirely.
 		// The first auth mode is auto-selected immediately when modes arrive
@@ -393,7 +420,19 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, getModesCmd
 		}
 
-		changeStageCmd := sendEvent(ChangeStage{proto.Stage_authModeSelection})
+		changeStage := ChangeStage{Stage: proto.Stage_authModeSelection}
+		if m.clientType == Gdm {
+			// Hold local selection until GDM acknowledges this stage change.
+			changeStage.authModesSessionID = m.currentSession.sessionID
+			changeStage.authModesRequestID = requestID
+			// The new list is held back until then. Drop the previous
+			// one (MFA, broker switch), so that an early GDM selection
+			// is deferred and not matched against stale modes.
+			m.pendingAuthModes = nil
+			m.authModeSelectionModel.Reset()
+			m.authModeSelectionModel.availableAuthModes = nil
+		}
+		changeStageCmd := sendEvent(changeStage)
 
 		// For native/SSH mode during MFA (auth.Next), the stage is still
 		// "challenge". We need to transition through authModeSelection so
@@ -410,6 +449,50 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		return m, tea.Sequence(getModesCmd, changeStageCmd)
 
+	case gdmAuthModesStageReady:
+		pending := m.pendingAuthModes
+		if pending == nil || pending.sessionID != msg.sessionID || pending.requestID != msg.requestID {
+			return m, nil
+		}
+		m.pendingAuthModes = nil
+		if !m.authModesRequestIsCurrent(msg.sessionID, msg.requestID) {
+			log.Debugf(context.TODO(), "Ignoring authentication modes for superseded session %q, request %d",
+				msg.sessionID, msg.requestID)
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.authModeSelectionModel, cmd = m.authModeSelectionModel.Update(*pending)
+		return m, cmd
+
+	case authModesReceived:
+		if m.clientType != Gdm {
+			break
+		}
+		if msg.sessionID == "" {
+			return m, sendEvent(pamError{
+				status: pam.ErrSystem,
+				msg:    "missing session ID for GDM authentication modes",
+			})
+		}
+		if !m.authModesRequestIsCurrent(msg.sessionID, msg.requestID) {
+			log.Debugf(context.TODO(), "Ignoring authentication modes for superseded session %q, request %d",
+				msg.sessionID, msg.requestID)
+			return m, nil
+		}
+		// GDM receives the mode list now. Hold the local selection until its
+		// stage-change acknowledgement arrives.
+		pending := msg
+		m.pendingAuthModes = &pending
+		var cmd tea.Cmd
+		m.gdmModel, cmd = m.gdmModel.Update(msg)
+		return m, cmd
+
+	case reselectAuthMode:
+		if m.clientType == Gdm && m.authModeSelectionModel.currentAuthModeSelectedID == "" {
+			// GDM can still show the previous challenge while new modes are fetched.
+			return m, nil
+		}
+
 	case AuthModeSelected:
 		safeMessageDebug(msg)
 		if m.currentSession == nil {
@@ -420,11 +503,16 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.ID = m.authModeSelectionModel.currentAuthModeSelectedID
 		}
 		if msg.ID == "" {
+			// The mode may have been cleared after the reselection was queued.
+			if m.clientType == Gdm {
+				return m, nil
+			}
 			return m, sendEvent(pamError{
 				status: pam.ErrSystem,
 				msg:    "reselection of current auth mode without current ID",
 			})
 		}
+		m.authModeSelectionModel.pendingAutoSelectedAuthModeID = ""
 		return m, tea.Sequence(
 			m.updateClientModel(msg),
 			getLayout(m.client, m.currentSession.sessionID, msg.ID),
@@ -451,6 +539,8 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		safeMessageDebug(msg)
 		m.sessionStartingForBroker = ""
 		m.currentSession = nil
+		m.pendingAuthModes = nil
+		m.authModeSelectionModel.Reset()
 		if m.clientType == Gdm {
 			m.gdmModel.pendingEchoAuthModeID = ""
 		}
@@ -478,6 +568,11 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	cmds = append(cmds, m.updateClientModel(msg))
 
 	return m, tea.Batch(cmds...)
+}
+
+func (m uiModel) authModesRequestIsCurrent(sessionID string, requestID uint64) bool {
+	return m.currentSession != nil && m.currentSession.sessionID == sessionID &&
+		m.authModesRequestID == requestID
 }
 
 func (m *uiModel) updateClientModel(msg tea.Msg) tea.Cmd {
@@ -552,9 +647,18 @@ func (m uiModel) currentStage() proto.Stage {
 }
 
 // changeStage returns a command acting to change the current stage and reset any previous views.
-func (m *uiModel) changeStage(s proto.Stage) tea.Cmd {
+func (m *uiModel) changeStage(change ChangeStage) tea.Cmd {
+	s := change.Stage
 	var commands []tea.Cmd
 	currentStage := m.currentStage()
+
+	if currentStage == s && change.authModesSessionID != "" {
+		return sendEvent(StageChanged{
+			Stage:              s,
+			authModesSessionID: change.authModesSessionID,
+			authModesRequestID: change.authModesRequestID,
+		})
+	}
 
 	if currentStage != s {
 		switch currentStage {
@@ -594,7 +698,11 @@ func (m *uiModel) changeStage(s proto.Stage) tea.Cmd {
 	}
 
 	if currentStage != s {
-		commands = append(commands, sendEvent(StageChanged{s}))
+		commands = append(commands, sendEvent(StageChanged{
+			Stage:              s,
+			authModesSessionID: change.authModesSessionID,
+			authModesRequestID: change.authModesRequestID,
+		}))
 	}
 
 	return tea.Sequence(commands...)

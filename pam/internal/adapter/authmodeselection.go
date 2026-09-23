@@ -18,8 +18,11 @@ type authModeSelectionModel struct {
 
 	supportedUILayouts        []*authd.UILayout
 	availableAuthModes        []*authd.GAMResponse_AuthenticationMode
-	autoSelectedAuthModeID    string
+	deferredAuthModeSelection authModeSelected
 	currentAuthModeSelectedID string
+	// pendingAutoSelectedAuthModeID suppresses a matching GDM selection while
+	// the local auto-selection is being sent back.
+	pendingAutoSelectedAuthModeID string
 }
 
 // supportedUILayoutsReceived is the internal event signalling that the current supported ui layout in the context have been received.
@@ -33,6 +36,8 @@ type supportedUILayoutsSet struct{}
 // authModesReceived is the internal event signalling that the supported authentication modes have been received.
 type authModesReceived struct {
 	authModes []*authd.GAMResponse_AuthenticationMode
+	sessionID string
+	requestID uint64
 }
 
 // authModeSelected is the internal event signalling that the an authentication mode has been selected.
@@ -46,15 +51,6 @@ func selectAuthMode(id string) tea.Cmd {
 	return func() tea.Msg {
 		return authModeSelected{
 			id: id,
-		}
-	}
-}
-
-func selectGdmAuthMode(id string) tea.Cmd {
-	return func() tea.Msg {
-		return authModeSelected{
-			id:      id,
-			fromGDM: true,
 		}
 	}
 }
@@ -117,13 +113,16 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 		if m.id != msg.id {
 			return m, cmd
 		}
+		if m.clientType == Gdm && len(m.availableAuthModes) == 0 {
+			// Keep early choices until GDM acknowledges the new mode list.
+			return m, cmd
+		}
 
-		safeMessageDebug(msg, "autoselect: %q", m.autoSelectedAuthModeID)
+		safeMessageDebug(msg, "autoselect: %q", m.deferredAuthModeSelection.id)
 
-		if m.autoSelectedAuthModeID != "" {
-			authMode := m.autoSelectedAuthModeID
-			m.autoSelectedAuthModeID = ""
-			return m, tea.Sequence(cmd, selectAuthMode(authMode))
+		if m.deferredAuthModeSelection.id != "" {
+			selectCmd := m.dispatchSelection(m.deferredAuthModeSelection)
+			return m, tea.Sequence(cmd, selectCmd)
 		}
 
 		return m, cmd
@@ -163,24 +162,18 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 			return m, cmd
 		}
 
-		firstAuthModeID := m.availableAuthModes[0].Id
-		selectedID := firstAuthModeID
-		if validAuthModeID(m.autoSelectedAuthModeID, m.availableAuthModes) {
-			selectedID = m.autoSelectedAuthModeID
+		selected := m.deferredAuthModeSelection
+		if !validAuthModeID(selected.id, m.availableAuthModes) {
+			selected = authModeSelected{id: m.availableAuthModes[0].Id}
 		}
 
 		if m.clientType != InteractiveTerminal && !m.Focused() {
-			m.autoSelectedAuthModeID = selectedID
+			m.deferredAuthModeSelection = selected
 			return m, cmd
 		}
 
-		// When already focused, honor a pending selection from before modes
-		// arrived (e.g. GDM client sent AuthModeSelected while stage change
-		// arrived before the mode list was fetched). Fall back to the first
-		// available mode.
-		m.autoSelectedAuthModeID = ""
-
-		return m, tea.Sequence(cmd, selectAuthMode(selectedID))
+		selectCmd := m.dispatchSelection(selected)
+		return m, tea.Sequence(cmd, selectCmd)
 
 	case listItemSelected:
 		if !m.Focused() {
@@ -194,6 +187,17 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 
 	case authModeSelected:
 		safeMessageDebug(msg)
+		if m.pendingAutoSelectedAuthModeID != "" {
+			if msg.fromGDM && msg.id == m.pendingAutoSelectedAuthModeID {
+				log.Debugf(context.TODO(),
+					"Ignoring duplicate GDM auth mode selection for pending auto-selection %q",
+					msg.id)
+				return m, nil
+			}
+			if msg.id != m.pendingAutoSelectedAuthModeID {
+				m.pendingAutoSelectedAuthModeID = ""
+			}
+		}
 		// Ensure auth mode id is valid
 		if !validAuthModeID(msg.id, m.availableAuthModes) {
 			if len(m.availableAuthModes) == 0 {
@@ -201,7 +205,7 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 				// mode list was fetched (e.g. GDM/Native MFA path in model.go
 				// where changeStageCmd runs before getModesCmd). Defer this
 				// selection; it will be applied when authModesReceived fires.
-				m.autoSelectedAuthModeID = msg.id
+				m.deferredAuthModeSelection = msg
 				return m, nil
 			}
 			log.Infof(context.TODO(), "authentication mode %q is not part of currently available authentication mode", msg.id)
@@ -225,6 +229,14 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 	}
 
 	return m, m.updateListModel(msg)
+}
+
+func (m *authModeSelectionModel) dispatchSelection(selection authModeSelected) tea.Cmd {
+	m.deferredAuthModeSelection = authModeSelected{}
+	if !selection.fromGDM {
+		m.pendingAutoSelectedAuthModeID = selection.id
+	}
+	return sendEvent(selection)
 }
 
 func (m *authModeSelectionModel) updateListModel(msg tea.Msg) tea.Cmd {
@@ -254,7 +266,7 @@ func validAuthModeID(id string, authModes []*authd.GAMResponse_AuthenticationMod
 }
 
 // getAuthenticationModes returns available authentication mode for this broker from authd.
-func getAuthenticationModes(client authd.PAMClient, sessionID string, uiLayouts []*authd.UILayout) tea.Cmd {
+func getAuthenticationModes(client authd.PAMClient, sessionID string, uiLayouts []*authd.UILayout, requestID uint64) tea.Cmd {
 	return func() tea.Msg {
 		gamReq := &authd.GAMRequest{
 			SessionId:          sessionID,
@@ -280,6 +292,8 @@ func getAuthenticationModes(client authd.PAMClient, sessionID string, uiLayouts 
 
 		return authModesReceived{
 			authModes: authModes,
+			sessionID: sessionID,
+			requestID: requestID,
 		}
 	}
 }
@@ -288,7 +302,8 @@ func getAuthenticationModes(client authd.PAMClient, sessionID string, uiLayouts 
 func (m *authModeSelectionModel) Reset() {
 	log.Debugf(context.TODO(), "%T: Reset", m)
 	m.currentAuthModeSelectedID = ""
-	m.autoSelectedAuthModeID = ""
+	m.deferredAuthModeSelection = authModeSelected{}
+	m.pendingAutoSelectedAuthModeID = ""
 }
 
 // SupportedUILayouts returns safely currently loaded supported ui layouts.

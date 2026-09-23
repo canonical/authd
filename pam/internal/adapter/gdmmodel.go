@@ -117,6 +117,11 @@ type gdmPollDone struct{}
 
 type gdmStopConversations struct{}
 
+type gdmAuthModesStageReady struct {
+	sessionID string
+	requestID uint64
+}
+
 // Init initializes the main model orchestrator.
 func (m gdmModel) Init() tea.Cmd {
 	return tea.Sequence(m.protoHello(),
@@ -238,7 +243,10 @@ func (m gdmModel) handlePollResponse(gdmPollResults []*gdm.EventData) (gdmModel,
 				m.pendingEchoAuthModeID = ""
 				break
 			}
-			commands = append(commands, selectGdmAuthMode(res.AuthModeSelected.AuthModeId))
+			commands = append(commands, sendEvent(authModeSelected{
+				id:      res.AuthModeSelected.AuthModeId,
+				fromGDM: true,
+			}))
 
 		case *gdm.EventData_IsAuthenticatedRequested:
 			if !m.waitingAuth {
@@ -275,7 +283,7 @@ func (m gdmModel) handlePollResponse(gdmPollResults []*gdm.EventData) (gdmModel,
 				})
 			}
 			log.Infof(context.TODO(), "GDM Stage changed to %s", res.StageChanged.Stage)
-			commands = append(commands, sendEvent(ChangeStage{res.StageChanged.Stage}))
+			commands = append(commands, sendEvent(ChangeStage{Stage: res.StageChanged.Stage}))
 		}
 	}
 
@@ -348,7 +356,7 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 		if msg.Stage == proto.Stage_authModeSelection {
 			m.pendingEchoAuthModeID = ""
 		}
-		return m, m.changeStage(msg.Stage)
+		return m, m.changeStage(msg.Stage, msg.authModesSessionID, msg.authModesRequestID)
 
 	case userSelected:
 		return m, m.emitEvent(&gdm.EventData_UserSelected{
@@ -371,9 +379,10 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 		})
 
 	case authModesReceived:
-		return m, m.emitEvent(&gdm.EventData_AuthModesReceived{
+		// Send the mode list before the following stage-change request.
+		return m, sendEvent(m.emitEventSync(&gdm.EventData_AuthModesReceived{
 			AuthModesReceived: &gdm.Events_AuthModesReceived{AuthModes: msg.authModes},
-		})
+		}))
 
 	case AuthModeSelected:
 		if !msg.fromGDM {
@@ -462,7 +471,7 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 	return m, nil
 }
 
-func (m gdmModel) changeStage(s proto.Stage) tea.Cmd {
+func (m gdmModel) changeStage(s proto.Stage, authModesSessionID string, requestID uint64) tea.Cmd {
 	return func() tea.Msg {
 		if !m.startConversation() {
 			return nil
@@ -479,6 +488,9 @@ func (m gdmModel) changeStage(s proto.Stage) tea.Cmd {
 			}
 		}
 		log.Debugf(context.TODO(), "Gdm stage change to %v sent", s)
+		if authModesSessionID != "" {
+			return gdmAuthModesStageReady{sessionID: authModesSessionID, requestID: requestID}
+		}
 		return nil
 	}
 }
