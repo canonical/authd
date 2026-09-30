@@ -50,8 +50,9 @@ To enable it:
    scope and store it as the Actions secret `GNOME_GITLAB_TOKEN`. GNOME's
    discussion API requires authentication even for these public projects.
    The token is used only by the collection step, not the AI agent or
-   Mattermost delivery. It is required for dry runs too. Missing credentials
-   or failed discussion reads fail the run rather than silently omitting news.
+   Mattermost delivery. It is required for dry runs too. If the token or a
+   discussion read is unavailable, that GNOME activity is reported as a gap;
+   other sources can still be sent.
 4. Allow Actions to run the pinned actions and to write contents on the
    `automation/competitor-watch-state` branch. Rulesets must permit the
    workflow to create and update this branch. No default-branch writes are
@@ -74,12 +75,15 @@ The first run uses committer dates from the initial baseline. Its snapshot is
 taken during collection and can be slightly later than the digest's time
 window. A rewritten history fails rather than silently resetting this cursor.
 
-A no-news run still sends a short message. Collection errors, excessive input
-(over 2 MB), invalid output, and rejected threat detection do not advance the
-checkpoint. Dry runs neither send messages nor change state; they still use
-Copilot inference. A webhook timeout or a failure to save after sending may
-cause a duplicate on retry. Incoming webhooks cannot provide exactly-once
-delivery. Review failed Actions runs before retrying.
+A no-news run still sends a short message. A fetch failure omits only the
+affected activity group and marks the report as partial. The checkpoint is
+not advanced until every group is collected, so retries can repeat activity
+that was already sent. Excessive input (over 2 MB), invalid output, and
+rejected threat detection also do not advance the checkpoint. Dry runs neither
+send messages nor change state; they still use Copilot inference. A webhook
+timeout or a failure to save after sending may cause a duplicate on retry.
+Incoming webhooks cannot provide exactly-once delivery. Review failed Actions
+runs before retrying.
 
 Do not delete the state branch to recover a failed run: this would reset the
 lookback and could skip news. Restore its checkpoint from branch history.

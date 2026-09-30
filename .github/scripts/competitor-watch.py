@@ -31,6 +31,10 @@ class WatchError(Exception):
     """An error that can be logged without disclosing credentials."""
 
 
+class FetchError(WatchError):
+    """A source activity could not be fetched."""
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -72,9 +76,9 @@ class GitHub:
             error.close()
             if error.code == 404 and missing_ok:
                 return None
-            raise WatchError(f"GitHub request failed (HTTP {error.code}): {method} {path}") from None
-        except (URLError, TimeoutError):
-            raise WatchError(f"GitHub request failed: {method} {path}") from None
+            raise FetchError(f"GitHub request failed (HTTP {error.code}): {method} {path}") from None
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            raise FetchError(f"GitHub request failed: {method} {path}") from None
 
     def pages(self, repository, endpoint, **params):
         page = 1
@@ -82,7 +86,7 @@ class GitHub:
             query = urlencode({**params, "per_page": 100, "page": page})
             items = self.api(f"{repository}/{endpoint}?{query}")
             if not isinstance(items, list):
-                raise WatchError("Expected a GitHub list response")
+                raise FetchError("Expected a GitHub list response")
             yield items
             if len(items) < 100:
                 return
@@ -144,40 +148,78 @@ def summarize(item, kind):
     return fields
 
 
-def collect_activity(github, since, until):
+def record_skip(skipped, activity, error=None):
+    if activity in skipped:
+        return
+    skipped.append(activity)
+    if error is None:
+        print(f"Skipping unavailable activity: {activity}", file=sys.stderr)
+    else:
+        print(f"Skipping {activity}: {error}", file=sys.stderr)
+
+
+def collect_or_skip(skipped, activity, fetch):
+    try:
+        return fetch()
+    except (FetchError, UnicodeDecodeError) as error:
+        record_skip(skipped, activity, error)
+        return []
+
+
+def collect_github_releases(github, repository, since, until):
+    releases = []
+    for page in github.pages(repository, "releases"):
+        for release in page:
+            if not release["draft"] and within(release["published_at"], since, until):
+                releases.append(summarize(release, "release"))
+    return releases
+
+
+def collect_github_merged_pull_requests(github, repository, since, until):
+    pulls = []
+    for page in github.pages(repository, "pulls", state="closed", sort="updated", direction="desc"):
+        for pull in page:
+            if within(pull["merged_at"], since, until):
+                pulls.append(summarize(pull, "pull"))
+        if page and timestamp(page[-1]["updated_at"]) <= since:
+            break
+    return pulls
+
+
+def collect_github_issues(github, repository, since, until):
+    issues = {}
+    for page in github.pages(repository, "issues", state="all", since=iso(since), sort="updated", direction="asc"):
+        for issue in page:
+            if "pull_request" not in issue and within(issue["updated_at"], since, until):
+                entry = summarize(issue, "issue")
+                entry["comments"] = []
+                issues[issue["number"]] = entry
+    for page in github.pages(repository, "issues/comments", since=iso(since), sort="updated", direction="asc"):
+        for comment in page:
+            number = int(comment["issue_url"].rsplit("/", 1)[1])
+            if number in issues and within(comment["updated_at"], since, until):
+                issues[number]["comments"].append({
+                    "url": comment["html_url"],
+                    "body": comment["body"],
+                    "created_at": comment["created_at"],
+                    "updated_at": comment["updated_at"],
+                })
+    return list(issues.values())
+
+
+def collect_activity(github, since, until, skipped):
     projects = {}
     for repository in REPOSITORIES:
-        activity = {"releases": [], "merged_pull_requests": [], "issues": []}
-        for page in github.pages(repository, "releases"):
-            for release in page:
-                if not release["draft"] and within(release["published_at"], since, until):
-                    activity["releases"].append(summarize(release, "release"))
-
-        for page in github.pages(repository, "pulls", state="closed", sort="updated", direction="desc"):
-            for pull in page:
-                if within(pull["merged_at"], since, until):
-                    activity["merged_pull_requests"].append(summarize(pull, "pull"))
-            if page and timestamp(page[-1]["updated_at"]) <= since:
-                break
-
-        issues = {}
-        for page in github.pages(repository, "issues", state="all", since=iso(since), sort="updated", direction="asc"):
-            for issue in page:
-                if "pull_request" not in issue and within(issue["updated_at"], since, until):
-                    entry = summarize(issue, "issue")
-                    entry["comments"] = []
-                    issues[issue["number"]] = entry
-        for page in github.pages(repository, "issues/comments", since=iso(since), sort="updated", direction="asc"):
-            for comment in page:
-                number = int(comment["issue_url"].rsplit("/", 1)[1])
-                if number in issues and within(comment["updated_at"], since, until):
-                    issues[number]["comments"].append({
-                        "url": comment["html_url"],
-                        "body": comment["body"],
-                        "created_at": comment["created_at"],
-                        "updated_at": comment["updated_at"],
-                    })
-        activity["issues"] = list(issues.values())
+        activity = {}
+        collectors = (
+            ("releases", lambda: collect_github_releases(github, repository, since, until)),
+            ("merged_pull_requests", lambda: collect_github_merged_pull_requests(github, repository, since, until)),
+            ("issues", lambda: collect_github_issues(github, repository, since, until)),
+        )
+        for kind, fetch in collectors:
+            activity[kind] = collect_or_skip(
+                skipped, f"{repository} {kind.replace('_', ' ')}", fetch
+            )
         projects[repository] = activity
     return projects
 
@@ -188,96 +230,107 @@ def public_get(url, headers=None):
             return response.read()
     except HTTPError as error:
         error.close()
-        raise WatchError(f"Public source request failed (HTTP {error.code}): {url}") from None
-    except (URLError, TimeoutError):
-        raise WatchError(f"Public source request failed: {url}") from None
+        raise FetchError(f"Public source request failed (HTTP {error.code}): {url}") from None
+    except OSError:
+        raise FetchError(f"Public source request failed: {url}") from None
 
 
 class GNOME:
     def __init__(self):
         self.token = os.environ.get("GNOME_GITLAB_TOKEN")
         if not self.token:
-            raise WatchError("GNOME_GITLAB_TOKEN with read_api scope is required for GNOME discussions")
+            raise FetchError("GNOME_GITLAB_TOKEN with read_api scope is required for GNOME discussions")
 
     def api(self, project, endpoint, **params):
         url = (
             f"https://gitlab.gnome.org/api/v4/projects/{quote(project, safe='')}/"
             f"{endpoint}?{urlencode(params)}"
         )
-        return json.loads(public_get(url, headers={"PRIVATE-TOKEN": self.token}))
+        try:
+            return json.loads(public_get(url, headers={"PRIVATE-TOKEN": self.token}))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise FetchError("GNOME GitLab returned invalid JSON") from None
 
     def pages(self, project, endpoint, **params):
         page = 1
         while True:
             items = self.api(project, endpoint, per_page=100, page=page, **params)
             if not isinstance(items, list):
-                raise WatchError("Expected a GNOME GitLab list response")
+                raise FetchError("Expected a GNOME GitLab list response")
             if not items:
                 return
             yield items
             page += 1
 
 
-def collect_gnome(gitlab, since, until):
+def collect_gnome_activity(gitlab, project, kind, pinned, since, until):
+    candidates = {}
+    for page in gitlab.pages(
+        project, kind, scope="all", state="all",
+        updated_after=iso(since), order_by="updated_at", sort="asc",
+        **({"confidential": "false"} if kind == "issues" else {}),
+    ):
+        for item in page:
+            candidates[item["iid"]] = item
+    # Check notes on watched items even if their parent timestamp did not
+    # change (for example, an edit to an older discussion comment).
+    for iid in pinned:
+        if iid not in candidates:
+            candidates[iid] = gitlab.api(project, f"{kind}/{iid}")
+    entries = []
+    for iid, item in candidates.items():
+        if item.get("confidential"):
+            raise WatchError("GNOME collection encountered a confidential item; refusing to export it")
+        comments = []
+        for page in gitlab.pages(
+            project, f"{kind}/{iid}/notes", order_by="updated_at", sort="desc",
+        ):
+            for note in page:
+                if note.get("internal") or note.get("confidential"):
+                    continue
+                if within(note["updated_at"], since, until):
+                    comments.append({
+                        "url": f"{item['web_url']}#note_{note['id']}",
+                        "body": note["body"],
+                        "created_at": note["created_at"],
+                        "updated_at": note["updated_at"],
+                        "system": note["system"],
+                    })
+            if page and timestamp(page[-1]["updated_at"]) <= since:
+                break
+        updated = within(item["updated_at"], since, until)
+        if not updated and not comments:
+            continue
+        entry = {
+            "url": item["web_url"],
+            "title": item["title"],
+            "body": item["description"] or "",
+            "number": iid,
+            "labels": item["labels"],
+            "state": item["state"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "updated_in_window": updated,
+            "watched": iid in pinned,
+            "comments": comments,
+        }
+        for key in ("draft", "merged_at", "closed_at", "sha"):
+            if key in item:
+                entry[key] = item[key]
+        entries.append(entry)
+    return entries
+
+
+def collect_gnome(gitlab, since, until, skipped):
     projects = {}
     for project, watched in GNOME_PROJECTS.items():
         activity = {}
         for kind, pinned in watched.items():
-            candidates = {}
-            for page in gitlab.pages(
-                project, kind, scope="all", state="all",
-                updated_after=iso(since), order_by="updated_at", sort="asc",
-                **({"confidential": "false"} if kind == "issues" else {}),
-            ):
-                for item in page:
-                    candidates[item["iid"]] = item
-            # Check notes on watched items even if their parent timestamp did
-            # not change (for example, an edit to an older discussion comment).
-            for iid in pinned:
-                if iid not in candidates:
-                    candidates[iid] = gitlab.api(project, f"{kind}/{iid}")
-            entries = []
-            for iid, item in candidates.items():
-                if item.get("confidential"):
-                    raise WatchError("GNOME collection encountered a confidential item; refusing to export it")
-                comments = []
-                for page in gitlab.pages(
-                    project, f"{kind}/{iid}/notes", order_by="updated_at", sort="desc",
-                ):
-                    for note in page:
-                        if note.get("internal") or note.get("confidential"):
-                            continue
-                        if within(note["updated_at"], since, until):
-                            comments.append({
-                                "url": f"{item['web_url']}#note_{note['id']}",
-                                "body": note["body"],
-                                "created_at": note["created_at"],
-                                "updated_at": note["updated_at"],
-                                "system": note["system"],
-                            })
-                    if page and timestamp(page[-1]["updated_at"]) <= since:
-                        break
-                updated = within(item["updated_at"], since, until)
-                if not updated and not comments:
-                    continue
-                entry = {
-                    "url": item["web_url"],
-                    "title": item["title"],
-                    "body": item["description"] or "",
-                    "number": iid,
-                    "labels": item["labels"],
-                    "state": item["state"],
-                    "created_at": item["created_at"],
-                    "updated_at": item["updated_at"],
-                    "updated_in_window": updated,
-                    "watched": iid in pinned,
-                    "comments": comments,
-                }
-                for key in ("draft", "merged_at", "closed_at", "sha"):
-                    if key in item:
-                        entry[key] = item[key]
-                entries.append(entry)
-            activity[kind] = entries
+            activity[kind] = collect_or_skip(
+                skipped,
+                f"GNOME GitLab {project} {kind.replace('_', ' ')}",
+                lambda: collect_gnome_activity(gitlab, project, kind, pinned, since, until),
+            )
         projects[f"{project} (GNOME GitLab)"] = activity
     return projects
 
@@ -287,9 +340,14 @@ def codeberg_pages(endpoint, **params):
     while True:
         # Codeberg may cap page sizes below GitHub's 100.
         query = urlencode({**params, "limit": 50, "page": page})
-        items = json.loads(public_get(f"https://codeberg.org/api/v1/repos/freeipa/freeipa/{endpoint}?{query}"))
+        try:
+            items = json.loads(public_get(
+                f"https://codeberg.org/api/v1/repos/freeipa/freeipa/{endpoint}?{query}"
+            ))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise FetchError("Codeberg returned invalid JSON") from None
         if not isinstance(items, list):
-            raise WatchError("Expected a Codeberg list response")
+            raise FetchError("Expected a Codeberg list response")
         if not items:
             return
         yield items
@@ -300,16 +358,22 @@ def freeipa_commits(since, previous_head):
     with tempfile.TemporaryDirectory(prefix="competitor-watch-") as directory:
         repository = f"{directory}/freeipa.git"
 
-        def git(*args):
+        def git(*args, fetch=False):
             result = subprocess.run(
                 ["git", "--no-pager", *args],
                 capture_output=True, text=True, check=False, timeout=300,
             )
             if result.returncode:
-                raise WatchError(f"FreeIPA git operation failed: {result.stderr.strip()}")
+                error = f"FreeIPA git operation failed: {result.stderr.strip()}"
+                if fetch:
+                    raise FetchError(error)
+                raise WatchError(error)
             return result.stdout.strip()
 
-        git("clone", "--quiet", "--bare", "--filter=blob:none", "--single-branch", f"{FREEIPA_URL}.git", repository)
+        git(
+            "clone", "--quiet", "--bare", "--filter=blob:none", "--single-branch",
+            f"{FREEIPA_URL}.git", repository, fetch=True,
+        )
         head = git("--git-dir", repository, "rev-parse", "HEAD")
         if previous_head:
             if not re.fullmatch(r"[0-9a-f]{40}", previous_head):
@@ -336,43 +400,61 @@ def freeipa_commits(since, previous_head):
         return entries, head
 
 
-def collect_freeipa(since, until, previous_head):
+def collect_freeipa(since, until, previous_head, skipped):
     activity = {"releases": [], "issues": [], "integrated_commits": []}
-    for page in codeberg_pages("releases"):
-        for release in page:
-            if not release["draft"] and within(release["published_at"], since, until):
-                entry = summarize(release, "release")
-                entry["release_notes"] = []
-                for url in sorted(set(re.findall(
-                    r"https://www\.freeipa\.org/release-notes/[0-9-]+\.html",
-                    entry["body"],
-                ))):
-                    entry["release_notes"].append({
-                        "url": url, "body": public_get(url).decode("utf-8"),
+
+    def collect_releases():
+        releases = []
+        for page in codeberg_pages("releases"):
+            for release in page:
+                if not release["draft"] and within(release["published_at"], since, until):
+                    entry = summarize(release, "release")
+                    entry["release_notes"] = []
+                    for url in sorted(set(re.findall(
+                        r"https://www\.freeipa\.org/release-notes/[0-9-]+\.html",
+                        entry["body"],
+                    ))):
+                        try:
+                            body = public_get(url).decode("utf-8")
+                        except (FetchError, UnicodeDecodeError) as error:
+                            record_skip(skipped, "FreeIPA release notes", error)
+                        else:
+                            entry["release_notes"].append({"url": url, "body": body})
+                    releases.append(entry)
+        return releases
+
+    def collect_issues():
+        issues = {}
+        for page in codeberg_pages("issues", state="all", type="issues", since=iso(since)):
+            for issue in page:
+                if within(issue["updated_at"], since, until):
+                    entry = summarize(issue, "issue")
+                    entry["comments"] = []
+                    issues[issue["number"]] = entry
+        for page in codeberg_pages("issues/comments", since=iso(since)):
+            for comment in page:
+                number = int(comment["issue_url"].rsplit("/", 1)[1])
+                if number in issues and within(comment["updated_at"], since, until):
+                    issues[number]["comments"].append({
+                        "url": comment["html_url"], "body": comment["body"],
+                        "created_at": comment["created_at"], "updated_at": comment["updated_at"],
                     })
-                activity["releases"].append(entry)
-    issues = {}
-    for page in codeberg_pages("issues", state="all", type="issues", since=iso(since)):
-        for issue in page:
-            if within(issue["updated_at"], since, until):
-                entry = summarize(issue, "issue")
-                entry["comments"] = []
-                issues[issue["number"]] = entry
-    for page in codeberg_pages("issues/comments", since=iso(since)):
-        for comment in page:
-            number = int(comment["issue_url"].rsplit("/", 1)[1])
-            if number in issues and within(comment["updated_at"], since, until):
-                issues[number]["comments"].append({
-                    "url": comment["html_url"], "body": comment["body"],
-                    "created_at": comment["created_at"], "updated_at": comment["updated_at"],
-                })
-    activity["issues"] = list(issues.values())
-    activity["integrated_commits"], head = freeipa_commits(since, previous_head)
+        return list(issues.values())
+
+    activity["releases"] = collect_or_skip(skipped, "FreeIPA releases", collect_releases)
+    activity["issues"] = collect_or_skip(skipped, "FreeIPA issues", collect_issues)
+    try:
+        activity["integrated_commits"], head = freeipa_commits(since, previous_head)
+    except FetchError as error:
+        record_skip(skipped, "FreeIPA integrated commits", error)
+        head = previous_head
+    except (OSError, subprocess.TimeoutExpired) as error:
+        record_skip(skipped, "FreeIPA integrated commits", error)
+        head = previous_head
     return activity, head
 
 
 def collect(github, output, now=None):
-    gitlab = GNOME()
     until = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     dry_run = os.environ.get("DRY_RUN", "true") == "true"
     state = github.state()
@@ -384,21 +466,33 @@ def collect(github, output, now=None):
     # Save the initial baseline even if collection or delivery later fails.
     if state is None and not dry_run:
         sha = github.initialize(iso(since))
+    skipped = []
+    projects = collect_activity(github, since, until, skipped)
+    freeipa, head = collect_freeipa(since, until, checkpoint.get("freeipa_head"), skipped)
+    projects["freeipa/freeipa (Codeberg)"] = freeipa
+    try:
+        gitlab = GNOME()
+    except FetchError as error:
+        record_skip(skipped, "GNOME GitLab discussions", error)
+        for project, watched in GNOME_PROJECTS.items():
+            projects[f"{project} (GNOME GitLab)"] = {kind: [] for kind in watched}
+    else:
+        projects.update(collect_gnome(gitlab, since, until, skipped))
     document = {
         "since": iso(since),
         "until": iso(until),
         "state_sha": sha,
         "dry_run": dry_run,
-        "projects": collect_activity(github, since, until),
+        "projects": projects,
+        "freeipa_head": head,
+        "skipped_activity": skipped,
     }
-    freeipa, head = collect_freeipa(since, until, checkpoint.get("freeipa_head"))
-    document["projects"]["freeipa/freeipa (Codeberg)"] = freeipa
-    document["projects"].update(collect_gnome(gitlab, since, until))
-    document["freeipa_head"] = head
     encoded = json.dumps(document, ensure_ascii=True, indent=2)
     if len(encoded.encode()) > MAX_INPUT_BYTES:
         raise WatchError("Activity exceeds the 2 MB input limit; narrow the backlog in reviewed code, not by skipping it")
     Path(output).write_text(encoded, encoding="utf-8")
+    if skipped:
+        print(f"Skipped activity that could not be fetched: {', '.join(skipped)}")
     print(f"Collected activity for {document['since']} < time <= {document['until']}")
 
 
@@ -425,10 +519,25 @@ def digest_message(agent_output, document):
     message = message.replace("@", "@\u200b")
     if len(message) > 10000:
         raise WatchError("Digest exceeds 10000 characters after disabling mentions")
+    skipped = document.get("skipped_activity", [])
+    if "FreeIPA integrated commits" in skipped:
+        code_status = "FreeIPA code: unavailable this run.\n"
+    elif document.get("freeipa_head"):
+        code_status = f"FreeIPA code: integrated commits through `{document['freeipa_head'][:12]}`.\n"
+    else:
+        code_status = "FreeIPA code: no snapshot available.\n"
+    warning = ""
+    if skipped:
+        warning = (
+            f"**Partial collection:** Could not fetch {', '.join(skipped)}. "
+            "The report may omit or have incomplete data for these activity groups. "
+            "The checkpoint was not advanced to retry them, so this digest may be repeated.\n\n"
+        )
     return (
         f"### Competitor digest\n"
         f"{document['since']} < activity <= {document['until']} (UTC)\n"
-        f"FreeIPA code: integrated commits through `{document['freeipa_head'][:12]}`.\n\n"
+        f"{code_status}\n"
+        f"{warning}"
         f"{message.strip()}\n\n"
         f"_AI-generated analysis; verify linked sources._\n"
         f"[Workflow run](https://github.com/{os.environ['GITHUB_REPOSITORY']}"
@@ -464,7 +573,8 @@ def deliver(github, input_path):
     message = digest_message(agent_output, document)
     if document["dry_run"] or os.environ.get("GH_AW_SAFE_OUTPUTS_STAGED") == "true":
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write(f"## Dry run: no message sent, checkpoint unchanged\n\n{message}\n")
+            status = "Partial dry run" if document.get("skipped_activity") else "Dry run"
+            summary.write(f"## {status}: no message sent, checkpoint unchanged\n\n{message}\n")
         return
     current = github.state()
     if current is None or current["sha"] != document["state_sha"] or state_data(current)["since"] != document["since"]:
@@ -472,6 +582,9 @@ def deliver(github, input_path):
     if timestamp(document["until"]) <= timestamp(document["since"]):
         raise WatchError("Invalid reporting window")
     post_mattermost(message)
+    if document.get("skipped_activity"):
+        print("Mattermost accepted the partial digest; checkpoint unchanged so skipped activity can be retried")
+        return
     # A failed save may produce a duplicate next time, but must never lose news.
     github.save(document["until"], current["sha"], document["freeipa_head"])
     print("Mattermost accepted the digest and the checkpoint was advanced")
