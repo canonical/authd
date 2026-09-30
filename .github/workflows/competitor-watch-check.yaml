@@ -1,0 +1,31 @@
+name: Check competitor watch
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/competitor-watch.py'
+      - '.github/scripts/test_competitor_watch.py'
+      - '.github/workflows/competitor-watch*'
+      - '.github/aw/actions-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+      - name: Test collection and delivery
+        run: python3 -m unittest discover -s .github/scripts -p 'test_competitor_watch.py'
+      - name: Check compiled workflow is current
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh extension install github/gh-aw --pin v0.89.21
+          gh aw compile competitor-watch --no-check-update
+          git --no-pager diff --exit-code -- .github/workflows/competitor-watch.lock.yml .github/aw/actions-lock.json .gitattributes
+      - name: Check generated Actions syntax
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/competitor-watch.lock.yml
