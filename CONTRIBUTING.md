@@ -10,7 +10,7 @@ the documentation, is published on our documentation site:
 The same pages are also available as source files in this repository, under
 [`docs/contributing/`](docs/contributing/).
 
-### Competitor watch
+### Upstream and competitor watch
 
 The private repository has a [GitHub Agentic Workflow](https://github.github.com/gh-aw/)
 in `.github/workflows/competitor-watch.md`. It runs on Mondays at 09:00 UTC
@@ -57,7 +57,7 @@ To enable it:
    workflow to create and update this branch. No default-branch writes are
    needed. Merge the workflow source, generated lock file, and helper scripts
    into the default branch of `canonical/authd-private`.
-5. Run **Competitor watch** from the Actions tab with `dry_run` enabled.
+5. Run **Upstream and competitor watch** from the Actions tab with `dry_run` enabled.
    Inspect the delivery job's summary. Run again with `dry_run` disabled to
    send a message. The repository/default-branch guard prevents fork runs.
 

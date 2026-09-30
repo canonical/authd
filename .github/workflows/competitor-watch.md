@@ -1,5 +1,5 @@
 ---
-name: Competitor watch
+name: Upstream and competitor watch
 description: Summarize competitors and GNOME authentication work for Mattermost.
 on:
   schedule:
@@ -84,7 +84,7 @@ safe-outputs:
           run: python3 .github/scripts/competitor-watch.py deliver --input /tmp/competitor-watch/competitor-input.json
 ---
 
-# Competitor watch
+# Upstream and competitor watch
 
 Read `/tmp/gh-aw/competitor-watch/competitor-input.json`. It contains the exact
 UTC reporting window and fully paginated activity for:
