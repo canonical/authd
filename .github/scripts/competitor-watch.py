@@ -12,12 +12,16 @@ import subprocess
 import sys
 import tempfile
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 REPOSITORIES = ("himmelblau-idm/himmelblau", "SSSD/sssd")
 FREEIPA_URL = "https://codeberg.org/freeipa/freeipa"
+GNOME_PROJECTS = {
+    "GNOME/gnome-shell": {"issues": (), "merge_requests": (4033,)},
+    "Teams/Design/os-mockups": {"issues": (220,), "merge_requests": ()},
+}
 STATE_BRANCH = "automation/competitor-watch-state"
 STATE_PATH = "competitor-watch-state.json"
 MAX_INPUT_BYTES = 2_000_000
@@ -178,15 +182,104 @@ def collect_activity(github, since, until):
     return projects
 
 
-def public_get(url):
+def public_get(url, headers=None):
     try:
-        with build_opener(NoRedirect).open(url, timeout=60) as response:
+        with build_opener(NoRedirect).open(Request(url, headers=headers or {}), timeout=60) as response:
             return response.read()
     except HTTPError as error:
         error.close()
         raise WatchError(f"Public source request failed (HTTP {error.code}): {url}") from None
     except (URLError, TimeoutError):
         raise WatchError(f"Public source request failed: {url}") from None
+
+
+class GNOME:
+    def __init__(self):
+        self.token = os.environ.get("GNOME_GITLAB_TOKEN")
+        if not self.token:
+            raise WatchError("GNOME_GITLAB_TOKEN with read_api scope is required for GNOME discussions")
+
+    def api(self, project, endpoint, **params):
+        url = (
+            f"https://gitlab.gnome.org/api/v4/projects/{quote(project, safe='')}/"
+            f"{endpoint}?{urlencode(params)}"
+        )
+        return json.loads(public_get(url, headers={"PRIVATE-TOKEN": self.token}))
+
+    def pages(self, project, endpoint, **params):
+        page = 1
+        while True:
+            items = self.api(project, endpoint, per_page=100, page=page, **params)
+            if not isinstance(items, list):
+                raise WatchError("Expected a GNOME GitLab list response")
+            if not items:
+                return
+            yield items
+            page += 1
+
+
+def collect_gnome(gitlab, since, until):
+    projects = {}
+    for project, watched in GNOME_PROJECTS.items():
+        activity = {}
+        for kind, pinned in watched.items():
+            candidates = {}
+            for page in gitlab.pages(
+                project, kind, scope="all", state="all",
+                updated_after=iso(since), order_by="updated_at", sort="asc",
+                **({"confidential": "false"} if kind == "issues" else {}),
+            ):
+                for item in page:
+                    candidates[item["iid"]] = item
+            # Check notes on watched items even if their parent timestamp did
+            # not change (for example, an edit to an older discussion comment).
+            for iid in pinned:
+                if iid not in candidates:
+                    candidates[iid] = gitlab.api(project, f"{kind}/{iid}")
+            entries = []
+            for iid, item in candidates.items():
+                if item.get("confidential"):
+                    raise WatchError("GNOME collection encountered a confidential item; refusing to export it")
+                comments = []
+                for page in gitlab.pages(
+                    project, f"{kind}/{iid}/notes", order_by="updated_at", sort="desc",
+                ):
+                    for note in page:
+                        if note.get("internal") or note.get("confidential"):
+                            continue
+                        if within(note["updated_at"], since, until):
+                            comments.append({
+                                "url": f"{item['web_url']}#note_{note['id']}",
+                                "body": note["body"],
+                                "created_at": note["created_at"],
+                                "updated_at": note["updated_at"],
+                                "system": note["system"],
+                            })
+                    if page and timestamp(page[-1]["updated_at"]) <= since:
+                        break
+                updated = within(item["updated_at"], since, until)
+                if not updated and not comments:
+                    continue
+                entry = {
+                    "url": item["web_url"],
+                    "title": item["title"],
+                    "body": item["description"] or "",
+                    "number": iid,
+                    "labels": item["labels"],
+                    "state": item["state"],
+                    "created_at": item["created_at"],
+                    "updated_at": item["updated_at"],
+                    "updated_in_window": updated,
+                    "watched": iid in pinned,
+                    "comments": comments,
+                }
+                for key in ("draft", "merged_at", "closed_at", "sha"):
+                    if key in item:
+                        entry[key] = item[key]
+                entries.append(entry)
+            activity[kind] = entries
+        projects[f"{project} (GNOME GitLab)"] = activity
+    return projects
 
 
 def codeberg_pages(endpoint, **params):
@@ -279,6 +372,7 @@ def collect_freeipa(since, until, previous_head):
 
 
 def collect(github, output, now=None):
+    gitlab = GNOME()
     until = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     dry_run = os.environ.get("DRY_RUN", "true") == "true"
     state = github.state()
@@ -299,6 +393,7 @@ def collect(github, output, now=None):
     }
     freeipa, head = collect_freeipa(since, until, checkpoint.get("freeipa_head"))
     document["projects"]["freeipa/freeipa (Codeberg)"] = freeipa
+    document["projects"].update(collect_gnome(gitlab, since, until))
     document["freeipa_head"] = head
     encoded = json.dumps(document, ensure_ascii=True, indent=2)
     if len(encoded.encode()) > MAX_INPUT_BYTES:

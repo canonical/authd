@@ -54,6 +54,7 @@ class CompetitorWatchTests(unittest.TestCase):
             "GITHUB_RUN_ID": "123",
             "GITHUB_SHA": "base-sha",
             "GH_TOKEN": "test-token",
+            "GNOME_GITLAB_TOKEN": "test-gnome-token",
             "DRY_RUN": "false",
             "GH_AW_SAFE_OUTPUTS_STAGED": "false",
             "GH_AW_AGENT_OUTPUT": str(self.path / "agent.json"),
@@ -66,6 +67,9 @@ class CompetitorWatchTests(unittest.TestCase):
         self.freeipa = patch.object(watch, "collect_freeipa", return_value=({}, "a" * 40))
         self.freeipa.start()
         self.addCleanup(self.freeipa.stop)
+        self.gnome = patch.object(watch, "collect_gnome", return_value={})
+        self.gnome.start()
+        self.addCleanup(self.gnome.stop)
         self.github.state.return_value = state()
         (self.path / "agent.json").write_text(json.dumps(output()))
         (self.path / "input.json").write_text(json.dumps(document()))
@@ -133,6 +137,38 @@ class CompetitorWatchTests(unittest.TestCase):
         self.github.save.assert_not_called()
         data = json.loads((self.path / "input.json").read_text())
         self.assertEqual(data["state_sha"], "initial-sha")
+
+    def test_missing_gnome_token_does_not_initialize_checkpoint(self):
+        os.environ["GNOME_GITLAB_TOKEN"] = ""
+        with self.assertRaisesRegex(watch.WatchError, "GNOME_GITLAB_TOKEN"):
+            watch.collect(self.github, self.path / "new.json", watch.timestamp(UNTIL))
+        self.github.state.assert_not_called()
+        self.github.initialize.assert_not_called()
+
+    @patch.object(watch, "collect_activity", return_value={})
+    def test_gnome_failure_does_not_export_partial_digest(self, activity):
+        watch.collect_gnome.side_effect = watch.WatchError("GNOME notes unavailable")
+        with self.assertRaisesRegex(watch.WatchError, "GNOME notes"):
+            watch.collect(self.github, self.path / "new.json", watch.timestamp(UNTIL))
+        self.github.save.assert_not_called()
+        self.assertFalse((self.path / "new.json").exists())
+
+    @patch.object(watch, "collect_activity", return_value={})
+    def test_gnome_sources_are_included_and_can_be_cited(self, activity):
+        url = "https://gitlab.gnome.org/Teams/Design/os-mockups/-/work_items/220"
+        note_url = f"{url}#note_1"
+        watch.collect_gnome.return_value = {
+            "Teams/Design/os-mockups (GNOME GitLab)": {
+                "issues": [{"url": url, "comments": [{"url": note_url}]}],
+            },
+        }
+        watch.collect(self.github, self.path / "input.json", watch.timestamp(UNTIL))
+        data = json.loads((self.path / "input.json").read_text())
+        message = watch.digest_message(output(f"[Design]({url}): [discussion]({note_url})"), data)
+        self.assertIn(note_url, message)
+        self.assertEqual(watch.collect_gnome.call_args.args[1:], (
+            watch.timestamp(SINCE), watch.timestamp(UNTIL),
+        ))
 
     @patch.object(watch, "collect_activity", side_effect=watch.WatchError("API failure"))
     def test_failed_collection_preserves_initial_baseline(self, activity):
@@ -256,6 +292,119 @@ class CompetitorWatchTests(unittest.TestCase):
         self.assertEqual(json.loads(base64.b64decode(saved["content"])), {
             "since": UNTIL, "freeipa_head": "a" * 40,
         })
+
+
+class GNOMETests(unittest.TestCase):
+    def item(self, iid, updated=UNTIL, **extra):
+        return {
+            "iid": iid, "web_url": f"https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/{iid}",
+            "title": "Draft: Implement embedded webview", "description": "Login flow",
+            "labels": [], "state": "opened", "created_at": SINCE, "updated_at": updated,
+            "draft": True, "sha": "head", **extra,
+        }
+
+    def note(self, identifier, updated=UNTIL, **extra):
+        return {
+            "id": identifier, "body": "Review", "created_at": SINCE,
+            "updated_at": updated, "system": False, **extra,
+        }
+
+    def test_missing_token_fails_explicitly(self):
+        with patch.dict(os.environ, {"GNOME_GITLAB_TOKEN": ""}):
+            with self.assertRaisesRegex(watch.WatchError, "GNOME_GITLAB_TOKEN"):
+                watch.GNOME()
+
+    @patch.object(watch, "public_get", side_effect=[b'[{"iid":1}]', b'[{"iid":2}]', b'[]'])
+    def test_api_auth_and_pagination(self, get):
+        with patch.dict(os.environ, {"GNOME_GITLAB_TOKEN": "secret"}):
+            gitlab = watch.GNOME()
+        self.assertEqual(len(list(gitlab.pages("Teams/Design/os-mockups", "issues"))), 2)
+        for call in get.call_args_list:
+            self.assertTrue(call.args[0].startswith(
+                "https://gitlab.gnome.org/api/v4/projects/Teams%2FDesign%2Fos-mockups/issues?"
+            ))
+            self.assertEqual(call.kwargs["headers"], {"PRIVATE-TOKEN": "secret"})
+            self.assertNotIn("secret", call.args[0])
+        self.assertIn("page=3", get.call_args.args[0])
+
+    def test_discussion_activity_and_watched_items(self):
+        gitlab = MagicMock()
+        gitlab.api.side_effect = lambda project, endpoint: self.item(int(endpoint.rsplit("/", 1)[1]), SINCE)
+
+        def pages(project, endpoint, **params):
+            if endpoint == "issues":
+                return []
+            if endpoint == "merge_requests":
+                return [[self.item(10)], [self.item(11, "2026-09-29T09:00:00Z")]]
+            if endpoint == "merge_requests/10/notes":
+                return [[self.note(1, system=True)], [self.note(2)]]
+            if endpoint == "merge_requests/11/notes":
+                return [[self.note(3, "2026-09-29T09:00:00Z"), self.note(4, SINCE)]]
+            if endpoint.endswith("/220/notes"):
+                return [[self.note(5, internal=True), self.note(6)]]
+            if endpoint.endswith("/4033/notes"):
+                return [[self.note(7)]]
+            self.fail(endpoint)
+
+        gitlab.pages.side_effect = pages
+        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL))
+        self.assertEqual(set(result), {f"{project} (GNOME GitLab)" for project in watch.GNOME_PROJECTS})
+        shell = result["GNOME/gnome-shell (GNOME GitLab)"]["merge_requests"]
+        self.assertEqual([entry["number"] for entry in shell], [10, 4033])
+        self.assertTrue(shell[0]["draft"])
+        self.assertEqual(len(shell[0]["comments"]), 2)
+        self.assertTrue(shell[0]["comments"][0]["system"])
+        self.assertTrue(shell[1]["watched"])
+        self.assertFalse(shell[1]["updated_in_window"])
+        design = result["Teams/Design/os-mockups (GNOME GitLab)"]["issues"][0]
+        self.assertEqual(len(design["comments"]), 1)
+        self.assertTrue(design["comments"][0]["url"].endswith("#note_6"))
+        self.assertEqual(design["comments"][0]["created_at"], SINCE)
+        self.assertEqual(design["comments"][0]["updated_at"], UNTIL)
+        for call in gitlab.pages.call_args_list:
+            if call.args[1] in ("issues", "merge_requests"):
+                self.assertEqual(call.kwargs["state"], "all")
+                self.assertEqual(call.kwargs["updated_after"], SINCE)
+
+    def test_unchanged_watched_items_are_not_news(self):
+        gitlab = MagicMock()
+        gitlab.pages.return_value = []
+        gitlab.api.side_effect = lambda project, endpoint: self.item(int(endpoint.rsplit("/", 1)[1]), SINCE)
+        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL))
+        self.assertTrue(all(not entries for activity in result.values() for entries in activity.values()))
+        self.assertEqual(gitlab.api.call_count, 2)
+
+    def test_watched_item_already_in_list_is_not_duplicated(self):
+        gitlab = MagicMock()
+
+        def pages(project, endpoint, **params):
+            if project == "GNOME/gnome-shell" and endpoint == "merge_requests":
+                return [[self.item(4033)]]
+            return []
+
+        gitlab.pages.side_effect = pages
+        gitlab.api.return_value = self.item(220, SINCE)
+        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL))
+        self.assertEqual(len(result["GNOME/gnome-shell (GNOME GitLab)"]["merge_requests"]), 1)
+        gitlab.api.assert_called_once_with("Teams/Design/os-mockups", "issues/220")
+
+    def test_failed_note_read_fails_collection(self):
+        gitlab = MagicMock()
+        gitlab.pages.side_effect = lambda project, endpoint, **kwargs: (
+            [] if endpoint in ("issues", "merge_requests") else self.fail_read()
+        )
+        gitlab.api.return_value = self.item(4033)
+        with self.assertRaisesRegex(watch.WatchError, "HTTP 401"):
+            watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL))
+
+    def fail_read(self):
+        raise watch.WatchError("HTTP 401")
+
+    def test_confidential_item_is_not_exported(self):
+        gitlab = MagicMock()
+        gitlab.pages.return_value = [[self.item(10, confidential=True)]]
+        with self.assertRaisesRegex(watch.WatchError, "confidential"):
+            watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL))
 
 
 class FreeIPATests(unittest.TestCase):

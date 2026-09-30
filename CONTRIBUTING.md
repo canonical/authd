@@ -26,6 +26,16 @@ pull requests, so integrated commits replace merged PRs in its digest.
 New and edited issue comments provide context. Other branches, mailing lists,
 blogs, and release-note edits to old releases are not monitored.
 
+The digest also covers authentication-related issues and merge requests in
+GNOME GitLab's `GNOME/gnome-shell` and `Teams/Design/os-mockups` projects,
+including open/draft proposals and new or edited comments. The collector
+retrieves all updated items; the agent selects relevant authentication work.
+It explicitly watches the [passwordless login design](https://gitlab.gnome.org/Teams/Design/os-mockups/-/work_items/220)
+and [embedded webview MR](https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/4033).
+Notes on these watched items are checked even when their parent timestamp
+has not changed. Unchanged proposals are not repeated as news. Other GNOME
+projects and changes to design image files outside issues/MRs are not monitored.
+
 To enable it:
 
 1. Add `MATTERMOST_WEBHOOK_URL` as an Actions secret. Use an HTTPS incoming
@@ -36,12 +46,18 @@ To enable it:
    **Copilot Requests: Read**. See the
    [gh-aw authentication guide](https://github.github.com/gh-aw/reference/auth/).
    Inference uses that user's quota. Do not put either secret in a file.
-3. Allow Actions to run the pinned actions and to write contents on the
+3. Create a personal access token on **gitlab.gnome.org** with **read_api**
+   scope and store it as the Actions secret `GNOME_GITLAB_TOKEN`. GNOME's
+   discussion API requires authentication even for these public projects.
+   The token is used only by the collection step, not the AI agent or
+   Mattermost delivery. It is required for dry runs too. Missing credentials
+   or failed discussion reads fail the run rather than silently omitting news.
+4. Allow Actions to run the pinned actions and to write contents on the
    `automation/competitor-watch-state` branch. Rulesets must permit the
    workflow to create and update this branch. No default-branch writes are
    needed. Merge the workflow source, generated lock file, and helper scripts
    into the default branch of `canonical/authd-private`.
-4. Run **Competitor watch** from the Actions tab with `dry_run` enabled.
+5. Run **Competitor watch** from the Actions tab with `dry_run` enabled.
    Inspect the delivery job's summary. Run again with `dry_run` disabled to
    send a message. The repository/default-branch guard prevents fork runs.
 
