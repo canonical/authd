@@ -232,6 +232,18 @@ class CompetitorWatchTests(unittest.TestCase):
             with self.assertRaises(watch.WatchError):
                 watch.digest_message({"items": items}, document())
 
+    def test_digest_header_uses_a_human_readable_window(self):
+        message = watch.digest_message(output(), document())
+
+        self.assertIn("### Upstream and competitor digest", message)
+        self.assertIn(
+            "Reporting period: September 21, 2026 at 09:00 UTC to "
+            "September 28, 2026 at 09:00 UTC",
+            message,
+        )
+        self.assertNotIn("FreeIPA code:", message)
+        self.assertNotIn("integrated commits through", message)
+
     def test_markdown_links_match_collected_source_urls(self):
         codeberg = "https://codeberg.org/freeipa/freeipa/commit/fce8d79844b7b2ec85dc30428001e334c4747932"
         gitlab = "https://gitlab.gnome.org/GNOME/gnome-shell/-/work_items/9448"
@@ -281,7 +293,7 @@ class CompetitorWatchTests(unittest.TestCase):
 
         message = watch.digest_message(output(), partial)
         self.assertIn("Partial collection", message)
-        self.assertIn("FreeIPA code: unavailable this run.", message)
+        self.assertNotIn("FreeIPA code:", message)
         watch.deliver(self.github, self.path / "input.json")
 
         post.assert_called_once()

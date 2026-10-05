@@ -51,6 +51,11 @@ def iso(value):
     return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def human_timestamp(value):
+    value = timestamp(value)
+    return f"{value:%B} {value.day}, {value.year} at {value:%H:%M} UTC"
+
+
 class GitHub:
     def __init__(self):
         self.repository = os.environ["GITHUB_REPOSITORY"]
@@ -521,12 +526,6 @@ def digest_message(agent_output, document):
     if len(message) > 10000:
         raise WatchError("Digest exceeds 10000 characters after disabling mentions")
     skipped = document.get("skipped_activity", [])
-    if "FreeIPA integrated commits" in skipped:
-        code_status = "FreeIPA code: unavailable this run.\n"
-    elif document.get("freeipa_head"):
-        code_status = f"FreeIPA code: integrated commits through `{document['freeipa_head'][:12]}`.\n"
-    else:
-        code_status = "FreeIPA code: no snapshot available.\n"
     warning = ""
     if skipped:
         warning = (
@@ -535,9 +534,9 @@ def digest_message(agent_output, document):
             "The checkpoint was not advanced to retry them, so this digest may be repeated.\n\n"
         )
     return (
-        f"### Competitor digest\n"
-        f"{document['since']} < activity <= {document['until']} (UTC)\n"
-        f"{code_status}\n"
+        f"### Upstream and competitor digest\n"
+        f"Reporting period: {human_timestamp(document['since'])} to "
+        f"{human_timestamp(document['until'])}\n\n"
         f"{warning}"
         f"{message.strip()}\n\n"
         f"_AI-generated analysis; verify linked sources._\n"
