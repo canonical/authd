@@ -19,12 +19,16 @@ features:
   group-concurrency-queue: false
 permissions:
   contents: read
+strict: false
 engine: copilot
 checkout: false
 timeout-minutes: 20
 network:
   allowed:
     - defaults
+    - codeberg.org
+    - gitlab.gnome.org
+    - www.freeipa.org
 tools:
   github: false
   bash: ["cat", "jq"]
@@ -154,9 +158,10 @@ GNOME authentication section, and up to three concrete follow-ups when warranted
 Include all three competitors and GNOME even when one
 has no significant news. Prefer at most three meaningful bullets per project;
 omit routine CI and dependency churn unless it affects users. Every factual
-claim about upstream work must link to a source URL in the input. Use full
-Markdown links, not bare issue numbers. Do not reproduce long source excerpts.
-Do not include images, HTML, or user/channel mentions.
+claim about upstream work must link to a source URL in the input. Copy each
+source entry's `url` exactly; do not abbreviate, reconstruct, or redact it.
+Use full Markdown links, not bare issue numbers. Do not reproduce long source
+excerpts. Do not include images, HTML, or user/channel mentions.
 
 Only send a no-news digest naming all three competitors and GNOME when
 `skipped_activity` is empty. If it is non-empty, report the available news

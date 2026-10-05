@@ -222,6 +222,8 @@ class CompetitorWatchTests(unittest.TestCase):
         self.assertIn("@\u200bchannel", text)
         self.assertNotIn("@channel", text)
         for message in ("", " " * 10, "x" * 10001, "@" * 5001, "https://evil.example",
+                        "[FreeIPA](codeberg.org/redacted)",
+                        "[FreeIPA]((codeberg.org/redacted)",
                         f"![image]({SOURCE})", "<b>html</b>"):
             with self.subTest(message=message[:30]), self.assertRaises(watch.WatchError):
                 watch.digest_message(output(message), document())
@@ -229,6 +231,31 @@ class CompetitorWatchTests(unittest.TestCase):
         for items in ([], output()["items"] * 2):
             with self.assertRaises(watch.WatchError):
                 watch.digest_message({"items": items}, document())
+
+    def test_markdown_links_match_collected_source_urls(self):
+        codeberg = "https://codeberg.org/freeipa/freeipa/commit/fce8d79844b7b2ec85dc30428001e334c4747932"
+        gitlab = "https://gitlab.gnome.org/GNOME/gnome-shell/-/work_items/9448"
+        upstream_document = document()
+        upstream_document["projects"].update({
+            "freeipa/freeipa (Codeberg)": {"integrated_commits": [{"url": codeberg}]},
+            "GNOME/gnome-shell (GNOME GitLab)": {"issues": [{"url": gitlab}]},
+        })
+
+        message = watch.digest_message(
+            output(f"[FreeIPA commit]({codeberg}) [GNOME issue]({gitlab})"),
+            upstream_document,
+        )
+        self.assertIn(codeberg, message)
+        self.assertIn(gitlab, message)
+
+        for link in (
+            "[FreeIPA](https://codeberg.org/redacted)",
+            "[GNOME](https://gitlab.gnome.org/redacted)",
+            "[FreeIPA](codeberg.org/redacted)",
+            "[GNOME]((gitlab.gnome.org/redacted)",
+        ):
+            with self.subTest(link=link), self.assertRaises(watch.WatchError):
+                watch.digest_message(output(link), upstream_document)
 
     @patch.object(watch, "post_mattermost")
     def test_delivery_precedes_checkpoint_save(self, post):

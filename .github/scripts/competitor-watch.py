@@ -513,7 +513,8 @@ def digest_message(agent_output, document):
                 allowed.update(comment["url"] for comment in entry.get("comments", []))
                 allowed.update(note["url"] for note in entry.get("release_notes", []))
     urls = re.findall(r"https?://[^\s<>\"')\]]+", message)
-    if any(url not in allowed for url in urls):
+    markdown_links = re.findall(r"\]\(([^)\s]*)", message)
+    if any(url not in allowed for url in urls + markdown_links):
         raise WatchError("Digest contains a link that was not in the collected sources")
     # Mattermost mentions must not notify users or whole channels.
     message = message.replace("@", "@\u200b")
