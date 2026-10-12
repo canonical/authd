@@ -22,6 +22,10 @@ GNOME_PROJECTS = {
     "GNOME/gnome-shell": {"issues": (), "merge_requests": (4033,)},
     "Teams/Design/os-mockups": {"issues": (220,), "merge_requests": ()},
 }
+GNOME_WATCHED_URLS = (
+    "https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/4033",
+    "https://gitlab.gnome.org/Teams/Design/os-mockups/-/work_items/220",
+)
 STATE_BRANCH = "automation/competitor-watch-state"
 STATE_PATH = "competitor-watch-state.json"
 MAX_INPUT_BYTES = 2_000_000
@@ -501,6 +505,29 @@ def collect(github, output, now=None):
     print(f"Collected activity for {document['since']} < time <= {document['until']}")
 
 
+def expand_short_freeipa_commit_links(message, allowed):
+    prefix = f"{FREEIPA_URL}/commit/"
+    commits = {
+        url[len(prefix):]: url
+        for url in allowed
+        if url.startswith(prefix)
+        and re.fullmatch(r"[0-9a-f]{40}", url[len(prefix):])
+    }
+    pattern = re.compile(re.escape(prefix) + r"([0-9a-fA-F]{7,39})(?![0-9a-fA-F])")
+
+    def expand(match):
+        short_sha = match.group(1).lower()
+        # Restore a short hash only when the collected sources identify one commit.
+        matches = [
+            url
+            for sha, url in commits.items()
+            if sha.startswith(short_sha) or sha.endswith(short_sha)
+        ]
+        return matches[0] if len(matches) == 1 else match.group(0)
+
+    return pattern.sub(expand, message)
+
+
 def digest_message(agent_output, document):
     items = [item for item in agent_output["items"] if item.get("type") == "mattermost_notify"]
     if len(items) != 1:
@@ -517,6 +544,8 @@ def digest_message(agent_output, document):
                 allowed.add(entry["url"])
                 allowed.update(comment["url"] for comment in entry.get("comments", []))
                 allowed.update(note["url"] for note in entry.get("release_notes", []))
+    allowed.update(GNOME_WATCHED_URLS)
+    message = expand_short_freeipa_commit_links(message, allowed)
     urls = re.findall(r"https?://[^\s<>\"')\]]+", message)
     markdown_links = re.findall(r"\]\(([^)\s]*)", message)
     if any(url not in allowed for url in urls + markdown_links):

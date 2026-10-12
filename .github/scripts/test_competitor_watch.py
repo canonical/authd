@@ -269,6 +269,48 @@ class CompetitorWatchTests(unittest.TestCase):
             with self.subTest(link=link), self.assertRaises(watch.WatchError):
                 watch.digest_message(output(link), upstream_document)
 
+    def test_watched_gnome_items_can_be_cited_without_activity(self):
+        message = watch.digest_message(
+            output(" ".join(f"[Watched item]({url})" for url in watch.GNOME_WATCHED_URLS)),
+            document(),
+        )
+
+        for url in watch.GNOME_WATCHED_URLS:
+            self.assertIn(url, message)
+
+    def test_short_freeipa_commit_links_expand_only_when_unambiguous(self):
+        suffix_sha = "483da17cdd33c67c6f90de447aa6adecba51530c"
+        prefix_sha = "deadbeef" + "0" * 32
+        suffix_url = f"{watch.FREEIPA_URL}/commit/{suffix_sha}"
+        prefix_url = f"{watch.FREEIPA_URL}/commit/{prefix_sha}"
+        upstream_document = document()
+        upstream_document["projects"]["freeipa/freeipa (Codeberg)"] = {
+            "integrated_commits": [{"url": suffix_url}, {"url": prefix_url}]
+        }
+
+        message = watch.digest_message(
+            output(
+                f"[Suffix]({watch.FREEIPA_URL}/commit/ba51530c) "
+                f"[Prefix]({watch.FREEIPA_URL}/commit/deadbeef)"
+            ),
+            upstream_document,
+        )
+        self.assertIn(f"[Suffix]({suffix_url})", message)
+        self.assertIn(f"[Prefix]({prefix_url})", message)
+
+        ambiguous_document = document()
+        ambiguous_document["projects"]["freeipa/freeipa (Codeberg)"] = {
+            "integrated_commits": [
+                {"url": f"{watch.FREEIPA_URL}/commit/{'1' * 32}ba51530c"},
+                {"url": f"{watch.FREEIPA_URL}/commit/{'2' * 32}ba51530c"},
+            ]
+        }
+        with self.assertRaisesRegex(watch.WatchError, "not in the collected sources"):
+            watch.digest_message(
+                output(f"[Ambiguous]({watch.FREEIPA_URL}/commit/ba51530c)"),
+                ambiguous_document,
+            )
+
     @patch.object(watch, "post_mattermost")
     def test_delivery_precedes_checkpoint_save(self, post):
         calls = MagicMock()
