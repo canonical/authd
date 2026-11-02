@@ -505,7 +505,7 @@ def collect(github, output, now=None):
     print(f"Collected activity for {document['since']} < time <= {document['until']}")
 
 
-def expand_short_freeipa_commit_links(message, allowed):
+def normalize_freeipa_links(message, allowed):
     prefix = f"{FREEIPA_URL}/commit/"
     commits = {
         url[len(prefix):]: url
@@ -525,7 +525,17 @@ def expand_short_freeipa_commit_links(message, allowed):
         ]
         return matches[0] if len(matches) == 1 else match.group(0)
 
-    return pattern.sub(expand, message)
+    message = pattern.sub(expand, message)
+
+    def restore_issue(match):
+        url = f"{FREEIPA_URL}/issues/{match.group(1)}"
+        return url if url in allowed else match.group(0)
+
+    return re.sub(
+        r"https://github\.com/freeipa/freeipa/issues/([0-9]+)(?![0-9])",
+        restore_issue,
+        message,
+    )
 
 
 def digest_message(agent_output, document):
@@ -545,7 +555,7 @@ def digest_message(agent_output, document):
                 allowed.update(comment["url"] for comment in entry.get("comments", []))
                 allowed.update(note["url"] for note in entry.get("release_notes", []))
     allowed.update(GNOME_WATCHED_URLS)
-    message = expand_short_freeipa_commit_links(message, allowed)
+    message = normalize_freeipa_links(message, allowed)
     urls = re.findall(r"https?://[^\s<>\"')\]]+", message)
     markdown_links = re.findall(r"\]\(([^)\s]*)", message)
     if any(url not in allowed for url in urls + markdown_links):

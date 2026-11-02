@@ -278,6 +278,33 @@ class CompetitorWatchTests(unittest.TestCase):
         for url in watch.GNOME_WATCHED_URLS:
             self.assertIn(url, message)
 
+    def test_freeipa_github_issue_links_restore_collected_codeberg_urls(self):
+        codeberg = f"{watch.FREEIPA_URL}/issues/10033"
+        github = "https://github.com/freeipa/freeipa/issues/10033"
+        upstream_document = document()
+        upstream_document["projects"]["freeipa/freeipa (Codeberg)"] = {
+            "issues": [{"url": codeberg}]
+        }
+
+        message = watch.digest_message(
+            output(f"See also [#10033]({github})."),
+            upstream_document,
+        )
+        self.assertIn(f"[#10033]({codeberg})", message)
+        self.assertNotIn(github, message)
+
+        for url in (
+            "https://github.com/freeipa/freeipa/issues/10034",
+            "https://github.com/freeipa/freeipa/issues/100330",
+            f"{github}#issuecomment-1",
+            "https://github.com/freeipa/freeipa/pull/10033",
+            "https://github.com/other/freeipa/issues/10033",
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(
+                watch.WatchError, "not in the collected sources",
+            ):
+                watch.digest_message(output(f"[Issue]({url})"), upstream_document)
+
     def test_short_freeipa_commit_links_expand_only_when_unambiguous(self):
         suffix_sha = "483da17cdd33c67c6f90de447aa6adecba51530c"
         prefix_sha = "deadbeef" + "0" * 32
