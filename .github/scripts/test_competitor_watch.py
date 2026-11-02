@@ -1,15 +1,14 @@
 import base64
-from datetime import datetime, timezone
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
-
 
 spec = importlib.util.spec_from_file_location(
     "watch", Path(__file__).with_name("competitor-watch.py")
@@ -49,22 +48,27 @@ class CompetitorWatchTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name)
-        self.environment = patch.dict(os.environ, {
-            "GITHUB_REPOSITORY": "canonical/authd-private",
-            "GITHUB_RUN_ID": "123",
-            "GITHUB_SHA": "base-sha",
-            "GH_TOKEN": "test-token",
-            "GNOME_GITLAB_TOKEN": "test-gnome-token",
-            "DRY_RUN": "false",
-            "GH_AW_SAFE_OUTPUTS_STAGED": "false",
-            "GH_AW_AGENT_OUTPUT": str(self.path / "agent.json"),
-            "GITHUB_STEP_SUMMARY": str(self.path / "summary.md"),
-            "MATTERMOST_WEBHOOK_URL": "https://chat.example.com/hooks/secret",
-        })
+        self.environment = patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "canonical/authd-private",
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_SHA": "base-sha",
+                "GH_TOKEN": "test-token",
+                "GNOME_GITLAB_TOKEN": "test-gnome-token",
+                "DRY_RUN": "false",
+                "GH_AW_SAFE_OUTPUTS_STAGED": "false",
+                "GH_AW_AGENT_OUTPUT": str(self.path / "agent.json"),
+                "GITHUB_STEP_SUMMARY": str(self.path / "summary.md"),
+                "MATTERMOST_WEBHOOK_URL": "https://chat.example.com/hooks/secret",
+            },
+        )
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.github = MagicMock()
-        self.freeipa = patch.object(watch, "collect_freeipa", return_value=({}, "a" * 40))
+        self.freeipa = patch.object(
+            watch, "collect_freeipa", return_value=({}, "a" * 40)
+        )
         self.freeipa.start()
         self.addCleanup(self.freeipa.stop)
         self.gnome = patch.object(watch, "collect_gnome", return_value={})
@@ -93,40 +97,62 @@ class CompetitorWatchTests(unittest.TestCase):
     def test_collection_filters_and_reads_all_pages(self):
         def issue(number, updated=UNTIL, **extra):
             return {
-                "number": number, "html_url": f"{SOURCE}{number}",
-                "title": "Example", "body": "Details", "updated_at": updated,
-                "labels": [], **extra,
+                "number": number,
+                "html_url": f"{SOURCE}{number}",
+                "title": "Example",
+                "body": "Details",
+                "updated_at": updated,
+                "labels": [],
+                **extra,
             }
 
         def pages(repository, endpoint, **params):
             if endpoint == "releases":
                 return [
                     [issue(1, draft=False, published_at=SINCE)],
-                    [issue(2, draft=False, published_at=UNTIL),
-                     issue(3, draft=True, published_at=UNTIL)],
+                    [
+                        issue(2, draft=False, published_at=UNTIL),
+                        issue(3, draft=True, published_at=UNTIL),
+                    ],
                 ]
             if endpoint == "pulls":
-                return [[issue(4, merged_at=UNTIL), issue(5, merged_at=None)],
-                        [issue(6, SINCE, merged_at=SINCE)]]
+                return [
+                    [issue(4, merged_at=UNTIL), issue(5, merged_at=None)],
+                    [issue(6, SINCE, merged_at=SINCE)],
+                ]
             if endpoint == "issues":
-                return [[issue(7), issue(8, pull_request={}), issue(9, SINCE)],
-                        [issue(10)]]
+                return [
+                    [issue(7), issue(8, pull_request={}), issue(9, SINCE)],
+                    [issue(10)],
+                ]
             if endpoint == "issues/comments":
-                return [[{
-                    "issue_url": "https://api.github.com/repos/SSSD/sssd/issues/7",
-                    "html_url": f"{SOURCE}#issuecomment-1",
-                    "body": "New comment", "created_at": UNTIL, "updated_at": UNTIL,
-                }]]
+                return [
+                    [
+                        {
+                            "issue_url": "https://api.github.com/repos/SSSD/sssd/issues/7",
+                            "html_url": f"{SOURCE}#issuecomment-1",
+                            "body": "New comment",
+                            "created_at": UNTIL,
+                            "updated_at": UNTIL,
+                        }
+                    ]
+                ]
             self.fail(endpoint)
 
         self.github.pages.side_effect = pages
-        result = watch.collect_activity(self.github, watch.timestamp(SINCE), watch.timestamp(UNTIL), [])
+        result = watch.collect_activity(
+            self.github, watch.timestamp(SINCE), watch.timestamp(UNTIL), []
+        )
         self.assertEqual(set(result), set(watch.REPOSITORIES))
         for activity in result.values():
             self.assertEqual([item["number"] for item in activity["releases"]], [2])
-            self.assertEqual([item["number"] for item in activity["merged_pull_requests"]], [4])
+            self.assertEqual(
+                [item["number"] for item in activity["merged_pull_requests"]], [4]
+            )
             self.assertEqual([item["number"] for item in activity["issues"]], [7, 10])
-            self.assertEqual(activity["issues"][0]["comments"][0]["body"], "New comment")
+            self.assertEqual(
+                activity["issues"][0]["comments"][0]["body"], "New comment"
+            )
 
     def test_unavailable_activity_is_skipped_independently(self):
         def pages(repository, endpoint, **params):
@@ -137,7 +163,10 @@ class CompetitorWatchTests(unittest.TestCase):
         self.github.pages.side_effect = pages
         skipped = []
         result = watch.collect_activity(
-            self.github, watch.timestamp(SINCE), watch.timestamp(UNTIL), skipped,
+            self.github,
+            watch.timestamp(SINCE),
+            watch.timestamp(UNTIL),
+            skipped,
         )
         self.assertEqual(skipped, [f"{watch.REPOSITORIES[0]} releases"])
         self.assertEqual(result[watch.REPOSITORIES[0]]["releases"], [])
@@ -182,13 +211,22 @@ class CompetitorWatchTests(unittest.TestCase):
         }
         watch.collect(self.github, self.path / "input.json", watch.timestamp(UNTIL))
         data = json.loads((self.path / "input.json").read_text())
-        message = watch.digest_message(output(f"[Design]({url}): [discussion]({note_url})"), data)
+        message = watch.digest_message(
+            output(f"[Design]({url}): [discussion]({note_url})"), data
+        )
         self.assertIn(note_url, message)
-        self.assertEqual(watch.collect_gnome.call_args.args[1:], (
-            watch.timestamp(SINCE), watch.timestamp(UNTIL), [],
-        ))
+        self.assertEqual(
+            watch.collect_gnome.call_args.args[1:],
+            (
+                watch.timestamp(SINCE),
+                watch.timestamp(UNTIL),
+                [],
+            ),
+        )
 
-    @patch.object(watch, "collect_activity", side_effect=watch.WatchError("API failure"))
+    @patch.object(
+        watch, "collect_activity", side_effect=watch.WatchError("API failure")
+    )
     def test_failed_collection_preserves_initial_baseline(self, activity):
         self.github.state.return_value = None
         with self.assertRaises(watch.WatchError):
@@ -201,7 +239,9 @@ class CompetitorWatchTests(unittest.TestCase):
     def test_collection_uses_old_checkpoint_not_last_week(self, activity):
         self.github.state.return_value = state("2026-01-01T00:00:00Z")
         watch.collect(self.github, self.path / "input.json", watch.timestamp(UNTIL))
-        self.assertEqual(activity.call_args.args[1], datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(
+            activity.call_args.args[1], datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
         self.github.save.assert_not_called()
 
     @patch.object(watch, "collect_activity", return_value={})
@@ -211,7 +251,9 @@ class CompetitorWatchTests(unittest.TestCase):
         watch.collect(self.github, self.path / "input.json", watch.timestamp(UNTIL))
         self.github.initialize.assert_not_called()
 
-    @patch.object(watch, "collect_activity", return_value={"large": "x" * watch.MAX_INPUT_BYTES})
+    @patch.object(
+        watch, "collect_activity", return_value={"large": "x" * watch.MAX_INPUT_BYTES}
+    )
     def test_large_input_fails_without_advancing(self, activity):
         with self.assertRaisesRegex(watch.WatchError, "input limit"):
             watch.collect(self.github, self.path / "input.json", watch.timestamp(UNTIL))
@@ -221,11 +263,21 @@ class CompetitorWatchTests(unittest.TestCase):
         text = watch.digest_message(output(f"[Source]({SOURCE}) @channel"), document())
         self.assertIn("@\u200bchannel", text)
         self.assertNotIn("@channel", text)
-        for message in ("", " " * 10, "x" * 10001, "@" * 5001, "https://evil.example",
-                        "[FreeIPA](codeberg.org/redacted)",
-                        "[FreeIPA]((codeberg.org/redacted)",
-                        f"![image]({SOURCE})", "<b>html</b>"):
-            with self.subTest(message=message[:30]), self.assertRaises(watch.WatchError):
+        for message in (
+            "",
+            " " * 10,
+            "x" * 10001,
+            "@" * 5001,
+            "https://evil.example",
+            "[FreeIPA](codeberg.org/redacted)",
+            "[FreeIPA]((codeberg.org/redacted)",
+            f"![image]({SOURCE})",
+            "<b>html</b>",
+        ):
+            with (
+                self.subTest(message=message[:30]),
+                self.assertRaises(watch.WatchError),
+            ):
                 watch.digest_message(output(message), document())
         watch.digest_message(output("x" * 10000), document())
         for items in ([], output()["items"] * 2):
@@ -248,10 +300,14 @@ class CompetitorWatchTests(unittest.TestCase):
         codeberg = "https://codeberg.org/freeipa/freeipa/commit/fce8d79844b7b2ec85dc30428001e334c4747932"
         gitlab = "https://gitlab.gnome.org/GNOME/gnome-shell/-/work_items/9448"
         upstream_document = document()
-        upstream_document["projects"].update({
-            "freeipa/freeipa (Codeberg)": {"integrated_commits": [{"url": codeberg}]},
-            "GNOME/gnome-shell (GNOME GitLab)": {"issues": [{"url": gitlab}]},
-        })
+        upstream_document["projects"].update(
+            {
+                "freeipa/freeipa (Codeberg)": {
+                    "integrated_commits": [{"url": codeberg}]
+                },
+                "GNOME/gnome-shell (GNOME GitLab)": {"issues": [{"url": gitlab}]},
+            }
+        )
 
         message = watch.digest_message(
             output(f"[FreeIPA commit]({codeberg}) [GNOME issue]({gitlab})"),
@@ -271,7 +327,9 @@ class CompetitorWatchTests(unittest.TestCase):
 
     def test_watched_gnome_items_can_be_cited_without_activity(self):
         message = watch.digest_message(
-            output(" ".join(f"[Watched item]({url})" for url in watch.GNOME_WATCHED_URLS)),
+            output(
+                " ".join(f"[Watched item]({url})" for url in watch.GNOME_WATCHED_URLS)
+            ),
             document(),
         )
 
@@ -300,8 +358,12 @@ class CompetitorWatchTests(unittest.TestCase):
             "https://github.com/freeipa/freeipa/pull/10033",
             "https://github.com/other/freeipa/issues/10033",
         ):
-            with self.subTest(url=url), self.assertRaisesRegex(
-                watch.WatchError, "not in the collected sources",
+            with (
+                self.subTest(url=url),
+                self.assertRaisesRegex(
+                    watch.WatchError,
+                    "not in the collected sources",
+                ),
             ):
                 watch.digest_message(output(f"[Issue]({url})"), upstream_document)
 
@@ -430,24 +492,39 @@ class CompetitorWatchTests(unittest.TestCase):
         saved = github.api.call_args.args[2]
         self.assertEqual(saved["branch"], watch.STATE_BRANCH)
         self.assertEqual(saved["sha"], "old-sha")
-        self.assertEqual(json.loads(base64.b64decode(saved["content"])), {
-            "since": UNTIL, "freeipa_head": "a" * 40,
-        })
+        self.assertEqual(
+            json.loads(base64.b64decode(saved["content"])),
+            {
+                "since": UNTIL,
+                "freeipa_head": "a" * 40,
+            },
+        )
 
 
 class GNOMETests(unittest.TestCase):
     def item(self, iid, updated=UNTIL, **extra):
         return {
-            "iid": iid, "web_url": f"https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/{iid}",
-            "title": "Draft: Implement embedded webview", "description": "Login flow",
-            "labels": [], "state": "opened", "created_at": SINCE, "updated_at": updated,
-            "draft": True, "sha": "head", **extra,
+            "iid": iid,
+            "web_url": f"https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/{iid}",
+            "title": "Draft: Implement embedded webview",
+            "description": "Login flow",
+            "labels": [],
+            "state": "opened",
+            "created_at": SINCE,
+            "updated_at": updated,
+            "draft": True,
+            "sha": "head",
+            **extra,
         }
 
     def note(self, identifier, updated=UNTIL, **extra):
         return {
-            "id": identifier, "body": "Review", "created_at": SINCE,
-            "updated_at": updated, "system": False, **extra,
+            "id": identifier,
+            "body": "Review",
+            "created_at": SINCE,
+            "updated_at": updated,
+            "system": False,
+            **extra,
         }
 
     def test_missing_token_fails_explicitly(self):
@@ -455,22 +532,30 @@ class GNOMETests(unittest.TestCase):
             with self.assertRaisesRegex(watch.WatchError, "GNOME_GITLAB_TOKEN"):
                 watch.GNOME()
 
-    @patch.object(watch, "public_get", side_effect=[b'[{"iid":1}]', b'[{"iid":2}]', b'[]'])
+    @patch.object(
+        watch, "public_get", side_effect=[b'[{"iid":1}]', b'[{"iid":2}]', b"[]"]
+    )
     def test_api_auth_and_pagination(self, get):
         with patch.dict(os.environ, {"GNOME_GITLAB_TOKEN": "secret"}):
             gitlab = watch.GNOME()
-        self.assertEqual(len(list(gitlab.pages("Teams/Design/os-mockups", "issues"))), 2)
+        self.assertEqual(
+            len(list(gitlab.pages("Teams/Design/os-mockups", "issues"))), 2
+        )
         for call in get.call_args_list:
-            self.assertTrue(call.args[0].startswith(
-                "https://gitlab.gnome.org/api/v4/projects/Teams%2FDesign%2Fos-mockups/issues?"
-            ))
+            self.assertTrue(
+                call.args[0].startswith(
+                    "https://gitlab.gnome.org/api/v4/projects/Teams%2FDesign%2Fos-mockups/issues?"
+                )
+            )
             self.assertEqual(call.kwargs["headers"], {"PRIVATE-TOKEN": "secret"})
             self.assertNotIn("secret", call.args[0])
         self.assertIn("page=3", get.call_args.args[0])
 
     def test_discussion_activity_and_watched_items(self):
         gitlab = MagicMock()
-        gitlab.api.side_effect = lambda project, endpoint: self.item(int(endpoint.rsplit("/", 1)[1]), SINCE)
+        gitlab.api.side_effect = lambda project, endpoint: self.item(
+            int(endpoint.rsplit("/", 1)[1]), SINCE
+        )
 
         def pages(project, endpoint, **params):
             if endpoint == "issues":
@@ -488,8 +573,13 @@ class GNOMETests(unittest.TestCase):
             self.fail(endpoint)
 
         gitlab.pages.side_effect = pages
-        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), [])
-        self.assertEqual(set(result), {f"{project} (GNOME GitLab)" for project in watch.GNOME_PROJECTS})
+        result = watch.collect_gnome(
+            gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), []
+        )
+        self.assertEqual(
+            set(result),
+            {f"{project} (GNOME GitLab)" for project in watch.GNOME_PROJECTS},
+        )
         shell = result["GNOME/gnome-shell (GNOME GitLab)"]["merge_requests"]
         self.assertEqual([entry["number"] for entry in shell], [10, 4033])
         self.assertTrue(shell[0]["draft"])
@@ -510,9 +600,19 @@ class GNOMETests(unittest.TestCase):
     def test_unchanged_watched_items_are_not_news(self):
         gitlab = MagicMock()
         gitlab.pages.return_value = []
-        gitlab.api.side_effect = lambda project, endpoint: self.item(int(endpoint.rsplit("/", 1)[1]), SINCE)
-        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), [])
-        self.assertTrue(all(not entries for activity in result.values() for entries in activity.values()))
+        gitlab.api.side_effect = lambda project, endpoint: self.item(
+            int(endpoint.rsplit("/", 1)[1]), SINCE
+        )
+        result = watch.collect_gnome(
+            gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), []
+        )
+        self.assertTrue(
+            all(
+                not entries
+                for activity in result.values()
+                for entries in activity.values()
+            )
+        )
         self.assertEqual(gitlab.api.call_count, 2)
 
     def test_watched_item_already_in_list_is_not_duplicated(self):
@@ -525,8 +625,12 @@ class GNOMETests(unittest.TestCase):
 
         gitlab.pages.side_effect = pages
         gitlab.api.return_value = self.item(220, SINCE)
-        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), [])
-        self.assertEqual(len(result["GNOME/gnome-shell (GNOME GitLab)"]["merge_requests"]), 1)
+        result = watch.collect_gnome(
+            gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), []
+        )
+        self.assertEqual(
+            len(result["GNOME/gnome-shell (GNOME GitLab)"]["merge_requests"]), 1
+        )
         gitlab.api.assert_called_once_with("Teams/Design/os-mockups", "issues/220")
 
     def test_failed_note_fetch_skips_activity_group(self):
@@ -536,12 +640,23 @@ class GNOMETests(unittest.TestCase):
         )
         gitlab.api.return_value = self.item(4033)
         skipped = []
-        result = watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), skipped)
-        self.assertEqual(skipped, [
-            "GNOME GitLab GNOME/gnome-shell merge requests",
-            "GNOME GitLab Teams/Design/os-mockups issues",
-        ])
-        self.assertTrue(all(not entries for activity in result.values() for entries in activity.values()))
+        result = watch.collect_gnome(
+            gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), skipped
+        )
+        self.assertEqual(
+            skipped,
+            [
+                "GNOME GitLab GNOME/gnome-shell merge requests",
+                "GNOME GitLab Teams/Design/os-mockups issues",
+            ],
+        )
+        self.assertTrue(
+            all(
+                not entries
+                for activity in result.values()
+                for entries in activity.values()
+            )
+        )
 
     def fail_read(self):
         raise watch.FetchError("HTTP 401")
@@ -550,19 +665,25 @@ class GNOMETests(unittest.TestCase):
         gitlab = MagicMock()
         gitlab.pages.return_value = [[self.item(10, confidential=True)]]
         with self.assertRaisesRegex(watch.WatchError, "confidential"):
-            watch.collect_gnome(gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), [])
+            watch.collect_gnome(
+                gitlab, watch.timestamp(SINCE), watch.timestamp(UNTIL), []
+            )
 
 
 class FreeIPATests(unittest.TestCase):
     @patch.object(watch, "public_get")
     def test_codeberg_pagination_does_not_assume_page_size(self, get):
-        get.side_effect = [b'[{"number": 1}]', b'[{"number": 2}]', b'[]']
+        get.side_effect = [b'[{"number": 1}]', b'[{"number": 2}]', b"[]"]
         self.assertEqual(len(list(watch.codeberg_pages("issues", state="all"))), 2)
         self.assertIn("page=3", get.call_args.args[0])
-        self.assertTrue(all(
-            call.args[0].startswith("https://codeberg.org/api/v1/repos/freeipa/freeipa/")
-            for call in get.call_args_list
-        ))
+        self.assertTrue(
+            all(
+                call.args[0].startswith(
+                    "https://codeberg.org/api/v1/repos/freeipa/freeipa/"
+                )
+                for call in get.call_args_list
+            )
+        )
 
     @patch.object(watch, "freeipa_commits", return_value=([], "a" * 40))
     @patch.object(watch, "public_get", return_value=b"<h1>Release notes</h1>")
@@ -572,39 +693,74 @@ class FreeIPATests(unittest.TestCase):
 
         def responses(endpoint, **params):
             if endpoint == "releases":
-                return [[{
-                    "html_url": f"{watch.FREEIPA_URL}/releases/tag/release-4-13-4",
-                    "name": "4.13.4", "draft": False, "published_at": UNTIL,
-                    "body": "https://www.freeipa.org/release-notes/4-13-4.html",
-                }]]
+                return [
+                    [
+                        {
+                            "html_url": f"{watch.FREEIPA_URL}/releases/tag/release-4-13-4",
+                            "name": "4.13.4",
+                            "draft": False,
+                            "published_at": UNTIL,
+                            "body": "https://www.freeipa.org/release-notes/4-13-4.html",
+                        }
+                    ]
+                ]
             if endpoint == "issues":
-                return [[{
-                    "html_url": issue_url, "number": 7, "title": "Bug",
-                    "body": "Details", "updated_at": UNTIL, "labels": [],
-                    "pull_request": None,
-                }]]
+                return [
+                    [
+                        {
+                            "html_url": issue_url,
+                            "number": 7,
+                            "title": "Bug",
+                            "body": "Details",
+                            "updated_at": UNTIL,
+                            "labels": [],
+                            "pull_request": None,
+                        }
+                    ]
+                ]
             if endpoint == "issues/comments":
-                return [[{
-                    "issue_url": issue_url, "html_url": f"{issue_url}#issuecomment-1",
-                    "body": "Updated", "created_at": SINCE, "updated_at": UNTIL,
-                }]]
+                return [
+                    [
+                        {
+                            "issue_url": issue_url,
+                            "html_url": f"{issue_url}#issuecomment-1",
+                            "body": "Updated",
+                            "created_at": SINCE,
+                            "updated_at": UNTIL,
+                        }
+                    ]
+                ]
             self.fail(endpoint)
 
         pages.side_effect = responses
-        activity, head = watch.collect_freeipa(watch.timestamp(SINCE), watch.timestamp(UNTIL), "b" * 40, [])
+        activity, head = watch.collect_freeipa(
+            watch.timestamp(SINCE), watch.timestamp(UNTIL), "b" * 40, []
+        )
         self.assertEqual(head, "a" * 40)
         self.assertEqual(activity["issues"][0]["comments"][0]["body"], "Updated")
-        self.assertEqual(activity["releases"][0]["release_notes"][0]["body"], "<h1>Release notes</h1>")
+        self.assertEqual(
+            activity["releases"][0]["release_notes"][0]["body"],
+            "<h1>Release notes</h1>",
+        )
         get.assert_called_once_with("https://www.freeipa.org/release-notes/4-13-4.html")
         self.assertEqual(commits.call_args.args[1], "b" * 40)
 
-    @patch.object(watch, "freeipa_commits", side_effect=watch.FetchError("Codeberg returned HTTP 504"))
+    @patch.object(
+        watch,
+        "freeipa_commits",
+        side_effect=watch.FetchError("Codeberg returned HTTP 504"),
+    )
     @patch.object(watch, "codeberg_pages", return_value=iter(()))
-    def test_unavailable_freeipa_commits_are_skipped_with_old_head(self, pages, commits):
+    def test_unavailable_freeipa_commits_are_skipped_with_old_head(
+        self, pages, commits
+    ):
         previous_head = "b" * 40
         skipped = []
         activity, head = watch.collect_freeipa(
-            watch.timestamp(SINCE), watch.timestamp(UNTIL), previous_head, skipped,
+            watch.timestamp(SINCE),
+            watch.timestamp(UNTIL),
+            previous_head,
+            skipped,
         )
         self.assertEqual(activity["integrated_commits"], [])
         self.assertEqual(head, previous_head)
@@ -612,7 +768,9 @@ class FreeIPATests(unittest.TestCase):
 
     def test_failed_freeipa_clone_is_a_fetch_error(self):
         result = subprocess.CompletedProcess(
-            args=["git", "clone"], returncode=128, stdout="",
+            args=["git", "clone"],
+            returncode=128,
+            stdout="",
             stderr="The requested URL returned error: 504",
         )
         with patch.object(watch.subprocess, "run", return_value=result):
@@ -630,7 +788,10 @@ class FreeIPATests(unittest.TestCase):
                     environment.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
                 return subprocess.run(
                     ["git", "--no-pager", "-C", str(repository), *args],
-                    env=environment, capture_output=True, text=True, check=True,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 ).stdout.strip()
 
             git("init", "--initial-branch=main")
@@ -638,7 +799,13 @@ class FreeIPATests(unittest.TestCase):
             git("config", "user.name", "Test")
             git("commit", "--allow-empty", "-m", "Baseline", date=SINCE)
             baseline = git("rev-parse", "HEAD")
-            git("commit", "--allow-empty", "-m", "Integrated old patch", date="2026-01-01T00:00:00Z")
+            git(
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Integrated old patch",
+                date="2026-01-01T00:00:00Z",
+            )
             old_patch = git("rev-parse", "HEAD")
             git("commit", "--allow-empty", "-m", "Recent patch", date=UNTIL)
             head = git("rev-parse", "HEAD")
@@ -652,13 +819,21 @@ class FreeIPATests(unittest.TestCase):
                 return run(command, **kwargs)
 
             with patch.object(watch.subprocess, "run", side_effect=local_clone):
-                entries, snapshot = watch.freeipa_commits(watch.timestamp(SINCE), baseline)
+                entries, snapshot = watch.freeipa_commits(
+                    watch.timestamp(SINCE), baseline
+                )
                 self.assertEqual(snapshot, head)
-                self.assertEqual({entry["url"].rsplit("/", 1)[1] for entry in entries}, {old_patch, head})
+                self.assertEqual(
+                    {entry["url"].rsplit("/", 1)[1] for entry in entries},
+                    {old_patch, head},
+                )
                 entries, snapshot = watch.freeipa_commits(watch.timestamp(SINCE), head)
                 self.assertEqual(entries, [])
                 entries, snapshot = watch.freeipa_commits(watch.timestamp(SINCE), None)
-                self.assertIn(f"{watch.FREEIPA_URL}/commit/{head}", [entry["url"] for entry in entries])
+                self.assertIn(
+                    f"{watch.FREEIPA_URL}/commit/{head}",
+                    [entry["url"] for entry in entries],
+                )
                 with self.assertRaises(watch.WatchError):
                     watch.freeipa_commits(watch.timestamp(SINCE), "f" * 40)
 

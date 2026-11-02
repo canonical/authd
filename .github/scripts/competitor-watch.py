@@ -3,18 +3,17 @@
 
 import argparse
 import base64
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
 
 REPOSITORIES = ("himmelblau-idm/himmelblau", "SSSD/sssd")
 FREEIPA_URL = "https://codeberg.org/freeipa/freeipa"
@@ -52,7 +51,11 @@ def timestamp(value):
 
 
 def iso(value):
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def human_timestamp(value):
@@ -85,7 +88,9 @@ class GitHub:
             error.close()
             if error.code == 404 and missing_ok:
                 return None
-            raise FetchError(f"GitHub request failed (HTTP {error.code}): {method} {path}") from None
+            raise FetchError(
+                f"GitHub request failed (HTTP {error.code}): {method} {path}"
+            ) from None
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             raise FetchError(f"GitHub request failed: {method} {path}") from None
 
@@ -126,7 +131,9 @@ class GitHub:
             f"{self.repository}/git/ref/heads/{STATE_BRANCH}", missing_ok=True
         )
         if branch is not None:
-            raise WatchError("State branch exists but its checkpoint is missing; restore it before running")
+            raise WatchError(
+                "State branch exists but its checkpoint is missing; restore it before running"
+            )
         self.api(
             f"{self.repository}/git/refs",
             "POST",
@@ -149,7 +156,16 @@ def summarize(item, kind):
         "title": item.get("title", item.get("name")),
         "body": item.get("body") or "",
     }
-    for key in ("number", "state", "created_at", "updated_at", "published_at", "merged_at", "tag_name", "prerelease"):
+    for key in (
+        "number",
+        "state",
+        "created_at",
+        "updated_at",
+        "published_at",
+        "merged_at",
+        "tag_name",
+        "prerelease",
+    ):
         if key in item:
             fields[key] = item[key]
     if kind == "issue":
@@ -186,7 +202,9 @@ def collect_github_releases(github, repository, since, until):
 
 def collect_github_merged_pull_requests(github, repository, since, until):
     pulls = []
-    for page in github.pages(repository, "pulls", state="closed", sort="updated", direction="desc"):
+    for page in github.pages(
+        repository, "pulls", state="closed", sort="updated", direction="desc"
+    ):
         for pull in page:
             if within(pull["merged_at"], since, until):
                 pulls.append(summarize(pull, "pull"))
@@ -197,22 +215,35 @@ def collect_github_merged_pull_requests(github, repository, since, until):
 
 def collect_github_issues(github, repository, since, until):
     issues = {}
-    for page in github.pages(repository, "issues", state="all", since=iso(since), sort="updated", direction="asc"):
+    for page in github.pages(
+        repository,
+        "issues",
+        state="all",
+        since=iso(since),
+        sort="updated",
+        direction="asc",
+    ):
         for issue in page:
-            if "pull_request" not in issue and within(issue["updated_at"], since, until):
+            if "pull_request" not in issue and within(
+                issue["updated_at"], since, until
+            ):
                 entry = summarize(issue, "issue")
                 entry["comments"] = []
                 issues[issue["number"]] = entry
-    for page in github.pages(repository, "issues/comments", since=iso(since), sort="updated", direction="asc"):
+    for page in github.pages(
+        repository, "issues/comments", since=iso(since), sort="updated", direction="asc"
+    ):
         for comment in page:
             number = int(comment["issue_url"].rsplit("/", 1)[1])
             if number in issues and within(comment["updated_at"], since, until):
-                issues[number]["comments"].append({
-                    "url": comment["html_url"],
-                    "body": comment["body"],
-                    "created_at": comment["created_at"],
-                    "updated_at": comment["updated_at"],
-                })
+                issues[number]["comments"].append(
+                    {
+                        "url": comment["html_url"],
+                        "body": comment["body"],
+                        "created_at": comment["created_at"],
+                        "updated_at": comment["updated_at"],
+                    }
+                )
     return list(issues.values())
 
 
@@ -221,8 +252,16 @@ def collect_activity(github, since, until, skipped):
     for repository in REPOSITORIES:
         activity = {}
         collectors = (
-            ("releases", lambda: collect_github_releases(github, repository, since, until)),
-            ("merged_pull_requests", lambda: collect_github_merged_pull_requests(github, repository, since, until)),
+            (
+                "releases",
+                lambda: collect_github_releases(github, repository, since, until),
+            ),
+            (
+                "merged_pull_requests",
+                lambda: collect_github_merged_pull_requests(
+                    github, repository, since, until
+                ),
+            ),
             ("issues", lambda: collect_github_issues(github, repository, since, until)),
         )
         for kind, fetch in collectors:
@@ -235,11 +274,15 @@ def collect_activity(github, since, until, skipped):
 
 def public_get(url, headers=None):
     try:
-        with build_opener(NoRedirect).open(Request(url, headers=headers or {}), timeout=60) as response:
+        with build_opener(NoRedirect).open(
+            Request(url, headers=headers or {}), timeout=60
+        ) as response:
             return response.read()
     except HTTPError as error:
         error.close()
-        raise FetchError(f"Public source request failed (HTTP {error.code}): {url}") from None
+        raise FetchError(
+            f"Public source request failed (HTTP {error.code}): {url}"
+        ) from None
     except OSError:
         raise FetchError(f"Public source request failed: {url}") from None
 
@@ -248,7 +291,9 @@ class GNOME:
     def __init__(self):
         self.token = os.environ.get("GNOME_GITLAB_TOKEN")
         if not self.token:
-            raise FetchError("GNOME_GITLAB_TOKEN with read_api scope is required for GNOME discussions")
+            raise FetchError(
+                "GNOME_GITLAB_TOKEN with read_api scope is required for GNOME discussions"
+            )
 
     def api(self, project, endpoint, **params):
         url = (
@@ -275,8 +320,13 @@ class GNOME:
 def collect_gnome_activity(gitlab, project, kind, pinned, since, until):
     candidates = {}
     for page in gitlab.pages(
-        project, kind, scope="all", state="all",
-        updated_after=iso(since), order_by="updated_at", sort="asc",
+        project,
+        kind,
+        scope="all",
+        state="all",
+        updated_after=iso(since),
+        order_by="updated_at",
+        sort="asc",
         **({"confidential": "false"} if kind == "issues" else {}),
     ):
         for item in page:
@@ -289,22 +339,29 @@ def collect_gnome_activity(gitlab, project, kind, pinned, since, until):
     entries = []
     for iid, item in candidates.items():
         if item.get("confidential"):
-            raise WatchError("GNOME collection encountered a confidential item; refusing to export it")
+            raise WatchError(
+                "GNOME collection encountered a confidential item; refusing to export it"
+            )
         comments = []
         for page in gitlab.pages(
-            project, f"{kind}/{iid}/notes", order_by="updated_at", sort="desc",
+            project,
+            f"{kind}/{iid}/notes",
+            order_by="updated_at",
+            sort="desc",
         ):
             for note in page:
                 if note.get("internal") or note.get("confidential"):
                     continue
                 if within(note["updated_at"], since, until):
-                    comments.append({
-                        "url": f"{item['web_url']}#note_{note['id']}",
-                        "body": note["body"],
-                        "created_at": note["created_at"],
-                        "updated_at": note["updated_at"],
-                        "system": note["system"],
-                    })
+                    comments.append(
+                        {
+                            "url": f"{item['web_url']}#note_{note['id']}",
+                            "body": note["body"],
+                            "created_at": note["created_at"],
+                            "updated_at": note["updated_at"],
+                            "system": note["system"],
+                        }
+                    )
             if page and timestamp(page[-1]["updated_at"]) <= since:
                 break
         updated = within(item["updated_at"], since, until)
@@ -338,7 +395,9 @@ def collect_gnome(gitlab, since, until, skipped):
             activity[kind] = collect_or_skip(
                 skipped,
                 f"GNOME GitLab {project} {kind.replace('_', ' ')}",
-                lambda: collect_gnome_activity(gitlab, project, kind, pinned, since, until),
+                lambda: collect_gnome_activity(
+                    gitlab, project, kind, pinned, since, until
+                ),
             )
         projects[f"{project} (GNOME GitLab)"] = activity
     return projects
@@ -350,9 +409,11 @@ def codeberg_pages(endpoint, **params):
         # Codeberg may cap page sizes below GitHub's 100.
         query = urlencode({**params, "limit": 50, "page": page})
         try:
-            items = json.loads(public_get(
-                f"https://codeberg.org/api/v1/repos/freeipa/freeipa/{endpoint}?{query}"
-            ))
+            items = json.loads(
+                public_get(
+                    f"https://codeberg.org/api/v1/repos/freeipa/freeipa/{endpoint}?{query}"
+                )
+            )
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise FetchError("Codeberg returned invalid JSON") from None
         if not isinstance(items, list):
@@ -370,7 +431,10 @@ def freeipa_commits(since, previous_head):
         def git(*args, fetch=False):
             result = subprocess.run(
                 ["git", "--no-pager", *args],
-                capture_output=True, text=True, check=False, timeout=300,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
             )
             if result.returncode:
                 error = f"FreeIPA git operation failed: {result.stderr.strip()}"
@@ -380,14 +444,27 @@ def freeipa_commits(since, previous_head):
             return result.stdout.strip()
 
         git(
-            "clone", "--quiet", "--bare", "--filter=blob:none", "--single-branch",
-            f"{FREEIPA_URL}.git", repository, fetch=True,
+            "clone",
+            "--quiet",
+            "--bare",
+            "--filter=blob:none",
+            "--single-branch",
+            f"{FREEIPA_URL}.git",
+            repository,
+            fetch=True,
         )
         head = git("--git-dir", repository, "rev-parse", "HEAD")
         if previous_head:
             if not re.fullmatch(r"[0-9a-f]{40}", previous_head):
                 raise WatchError("Invalid FreeIPA commit checkpoint")
-            git("--git-dir", repository, "merge-base", "--is-ancestor", previous_head, head)
+            git(
+                "--git-dir",
+                repository,
+                "merge-base",
+                "--is-ancestor",
+                previous_head,
+                head,
+            )
             revision = f"{previous_head}..{head}"
             filters = []
         else:
@@ -395,17 +472,26 @@ def freeipa_commits(since, previous_head):
             filters = [f"--since-as-filter={iso(since)}"]
         # After the first run, a commit range catches newly integrated commits
         # even if their author and committer dates precede the last digest.
-        result = git("--git-dir", repository, "log", "--format=%H%x00%cI%x00%B%x00", *filters, revision)
+        result = git(
+            "--git-dir",
+            repository,
+            "log",
+            "--format=%H%x00%cI%x00%B%x00",
+            *filters,
+            revision,
+        )
         entries = []
         if result:
             fields = result.rstrip("\x00").split("\x00")
             for index in range(0, len(fields), 3):
-                sha, date, body = fields[index:index + 3]
-                entries.append({
-                    "url": f"{FREEIPA_URL}/commit/{sha.strip()}",
-                    "committed_at": date,
-                    "body": body.strip(),
-                })
+                sha, date, body = fields[index : index + 3]
+                entries.append(
+                    {
+                        "url": f"{FREEIPA_URL}/commit/{sha.strip()}",
+                        "committed_at": date,
+                        "body": body.strip(),
+                    }
+                )
         return entries, head
 
 
@@ -416,13 +502,19 @@ def collect_freeipa(since, until, previous_head, skipped):
         releases = []
         for page in codeberg_pages("releases"):
             for release in page:
-                if not release["draft"] and within(release["published_at"], since, until):
+                if not release["draft"] and within(
+                    release["published_at"], since, until
+                ):
                     entry = summarize(release, "release")
                     entry["release_notes"] = []
-                    for url in sorted(set(re.findall(
-                        r"https://www\.freeipa\.org/release-notes/[0-9-]+\.html",
-                        entry["body"],
-                    ))):
+                    for url in sorted(
+                        set(
+                            re.findall(
+                                r"https://www\.freeipa\.org/release-notes/[0-9-]+\.html",
+                                entry["body"],
+                            )
+                        )
+                    ):
                         try:
                             body = public_get(url).decode("utf-8")
                         except (FetchError, UnicodeDecodeError) as error:
@@ -434,7 +526,9 @@ def collect_freeipa(since, until, previous_head, skipped):
 
     def collect_issues():
         issues = {}
-        for page in codeberg_pages("issues", state="all", type="issues", since=iso(since)):
+        for page in codeberg_pages(
+            "issues", state="all", type="issues", since=iso(since)
+        ):
             for issue in page:
                 if within(issue["updated_at"], since, until):
                     entry = summarize(issue, "issue")
@@ -444,13 +538,19 @@ def collect_freeipa(since, until, previous_head, skipped):
             for comment in page:
                 number = int(comment["issue_url"].rsplit("/", 1)[1])
                 if number in issues and within(comment["updated_at"], since, until):
-                    issues[number]["comments"].append({
-                        "url": comment["html_url"], "body": comment["body"],
-                        "created_at": comment["created_at"], "updated_at": comment["updated_at"],
-                    })
+                    issues[number]["comments"].append(
+                        {
+                            "url": comment["html_url"],
+                            "body": comment["body"],
+                            "created_at": comment["created_at"],
+                            "updated_at": comment["updated_at"],
+                        }
+                    )
         return list(issues.values())
 
-    activity["releases"] = collect_or_skip(skipped, "FreeIPA releases", collect_releases)
+    activity["releases"] = collect_or_skip(
+        skipped, "FreeIPA releases", collect_releases
+    )
     activity["issues"] = collect_or_skip(skipped, "FreeIPA issues", collect_issues)
     try:
         activity["integrated_commits"], head = freeipa_commits(since, previous_head)
@@ -477,7 +577,9 @@ def collect(github, output, now=None):
         sha = github.initialize(iso(since))
     skipped = []
     projects = collect_activity(github, since, until, skipped)
-    freeipa, head = collect_freeipa(since, until, checkpoint.get("freeipa_head"), skipped)
+    freeipa, head = collect_freeipa(
+        since, until, checkpoint.get("freeipa_head"), skipped
+    )
     projects["freeipa/freeipa (Codeberg)"] = freeipa
     try:
         gitlab = GNOME()
@@ -498,7 +600,9 @@ def collect(github, output, now=None):
     }
     encoded = json.dumps(document, ensure_ascii=True, indent=2)
     if len(encoded.encode()) > MAX_INPUT_BYTES:
-        raise WatchError("Activity exceeds the 2 MB input limit; narrow the backlog in reviewed code, not by skipping it")
+        raise WatchError(
+            "Activity exceeds the 2 MB input limit; narrow the backlog in reviewed code, not by skipping it"
+        )
     Path(output).write_text(encoded, encoding="utf-8")
     if skipped:
         print(f"Skipped activity that could not be fetched: {', '.join(skipped)}")
@@ -508,10 +612,9 @@ def collect(github, output, now=None):
 def normalize_freeipa_links(message, allowed):
     prefix = f"{FREEIPA_URL}/commit/"
     commits = {
-        url[len(prefix):]: url
+        url[len(prefix) :]: url
         for url in allowed
-        if url.startswith(prefix)
-        and re.fullmatch(r"[0-9a-f]{40}", url[len(prefix):])
+        if url.startswith(prefix) and re.fullmatch(r"[0-9a-f]{40}", url[len(prefix) :])
     }
     pattern = re.compile(re.escape(prefix) + r"([0-9a-fA-F]{7,39})(?![0-9a-fA-F])")
 
@@ -539,7 +642,11 @@ def normalize_freeipa_links(message, allowed):
 
 
 def digest_message(agent_output, document):
-    items = [item for item in agent_output["items"] if item.get("type") == "mattermost_notify"]
+    items = [
+        item
+        for item in agent_output["items"]
+        if item.get("type") == "mattermost_notify"
+    ]
     if len(items) != 1:
         raise WatchError("Expected exactly one mattermost_notify output")
     message = items[0].get("message")
@@ -587,8 +694,16 @@ def digest_message(agent_output, document):
 def post_mattermost(message):
     webhook = os.environ.get("MATTERMOST_WEBHOOK_URL", "")
     url = urlsplit(webhook)
-    if url.scheme != "https" or not url.hostname or url.username or url.password or not url.path.startswith("/hooks/"):
-        raise WatchError("MATTERMOST_WEBHOOK_URL must be an HTTPS Mattermost incoming webhook")
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username
+        or url.password
+        or not url.path.startswith("/hooks/")
+    ):
+        raise WatchError(
+            "MATTERMOST_WEBHOOK_URL must be an HTTPS Mattermost incoming webhook"
+        )
     request = Request(
         webhook,
         data=json.dumps({"text": message}).encode(),
@@ -598,31 +713,49 @@ def post_mattermost(message):
     try:
         with build_opener(NoRedirect).open(request, timeout=30) as response:
             if response.status != 200 or response.read().strip() != b"ok":
-                raise WatchError("Mattermost did not acknowledge the message; checkpoint unchanged")
+                raise WatchError(
+                    "Mattermost did not acknowledge the message; checkpoint unchanged"
+                )
     except HTTPError as error:
         error.close()
-        raise WatchError(f"Mattermost request failed (HTTP {error.code}); checkpoint unchanged") from None
+        raise WatchError(
+            f"Mattermost request failed (HTTP {error.code}); checkpoint unchanged"
+        ) from None
     except (URLError, TimeoutError):
-        raise WatchError("Mattermost delivery is uncertain; checkpoint unchanged, retry may duplicate the message") from None
+        raise WatchError(
+            "Mattermost delivery is uncertain; checkpoint unchanged, retry may duplicate the message"
+        ) from None
 
 
 def deliver(github, input_path):
     document = json.loads(Path(input_path).read_text(encoding="utf-8"))
-    agent_output = json.loads(Path(os.environ["GH_AW_AGENT_OUTPUT"]).read_text(encoding="utf-8"))
+    agent_output = json.loads(
+        Path(os.environ["GH_AW_AGENT_OUTPUT"]).read_text(encoding="utf-8")
+    )
     message = digest_message(agent_output, document)
     if document["dry_run"] or os.environ.get("GH_AW_SAFE_OUTPUTS_STAGED") == "true":
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            status = "Partial dry run" if document.get("skipped_activity") else "Dry run"
-            summary.write(f"## {status}: no message sent, checkpoint unchanged\n\n{message}\n")
+            status = (
+                "Partial dry run" if document.get("skipped_activity") else "Dry run"
+            )
+            summary.write(
+                f"## {status}: no message sent, checkpoint unchanged\n\n{message}\n"
+            )
         return
     current = github.state()
-    if current is None or current["sha"] != document["state_sha"] or state_data(current)["since"] != document["since"]:
+    if (
+        current is None
+        or current["sha"] != document["state_sha"]
+        or state_data(current)["since"] != document["since"]
+    ):
         raise WatchError("Checkpoint changed during this run; refusing stale delivery")
     if timestamp(document["until"]) <= timestamp(document["since"]):
         raise WatchError("Invalid reporting window")
     post_mattermost(message)
     if document.get("skipped_activity"):
-        print("Mattermost accepted the partial digest; checkpoint unchanged so skipped activity can be retried")
+        print(
+            "Mattermost accepted the partial digest; checkpoint unchanged so skipped activity can be retried"
+        )
         return
     # A failed save may produce a duplicate next time, but must never lose news.
     github.save(document["until"], current["sha"], document["freeipa_head"])
@@ -642,7 +775,9 @@ def main():
         else:
             deliver(github, args.input)
     except subprocess.TimeoutExpired:
-        print("Competitor watch failed: FreeIPA git operation timed out", file=sys.stderr)
+        print(
+            "Competitor watch failed: FreeIPA git operation timed out", file=sys.stderr
+        )
         return 1
     except (WatchError, KeyError, ValueError, OSError) as error:
         # Network errors are sanitized at the request boundary.
