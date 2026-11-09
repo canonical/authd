@@ -336,6 +336,60 @@ class CompetitorWatchTests(unittest.TestCase):
         for url in watch.GNOME_WATCHED_URLS:
             self.assertIn(url, message)
 
+    def test_release_notes_can_supply_same_repository_pr_citations(self):
+        for project in watch.REPOSITORIES:
+            with self.subTest(project=project):
+                pr = f"https://github.com/{project}/pull/9403"
+                release_document = document()
+                release_document["projects"][project] = {
+                    "releases": [
+                        {
+                            "url": f"https://github.com/{project}/releases/tag/2.14.0-beta2",
+                            "body": f"* Packaging fix by @contributor in {pr}\n",
+                        }
+                    ]
+                }
+
+                message = watch.digest_message(
+                    output(f"Release packaging fix ([PR]({pr}))."), release_document
+                )
+                self.assertIn(f"[PR]({pr})", message)
+
+    def test_release_note_citations_do_not_allow_unrelated_links(self):
+        pr = "https://github.com/SSSD/sssd/pull/9403"
+        unrelated = (
+            f"{pr}#discussion",
+            "https://github.com/SSSD/sssd/issues/9403",
+            "https://github.com/other/project/pull/9403",
+            "https://evil.example/secret",
+        )
+        cases = [(pr, f"{pr}0"), (f"{pr}0", pr)]
+        cases.extend((body, url) for url in unrelated for body in (pr, url))
+        for body, url in cases:
+            with self.subTest(url=url, body=body):
+                release_document = document()
+                release_document["projects"]["SSSD/sssd"]["releases"] = [
+                    {
+                        "url": "https://github.com/SSSD/sssd/releases/tag/2.14.0-beta2",
+                        "body": body,
+                    }
+                ]
+                with self.assertRaisesRegex(
+                    watch.WatchError, "not in the collected sources"
+                ):
+                    watch.digest_message(output(f"[Link]({url})"), release_document)
+
+        for kind in ("issues", "merged_pull_requests"):
+            with self.subTest(kind=kind):
+                issue_document = document()
+                issue_document["projects"]["SSSD/sssd"][kind] = [
+                    {"url": SOURCE, "body": pr}
+                ]
+                with self.assertRaisesRegex(
+                    watch.WatchError, "not in the collected sources"
+                ):
+                    watch.digest_message(output(f"[PR]({pr})"), issue_document)
+
     def test_freeipa_github_issue_links_restore_collected_codeberg_urls(self):
         codeberg = f"{watch.FREEIPA_URL}/issues/10033"
         github = "https://github.com/freeipa/freeipa/issues/10033"

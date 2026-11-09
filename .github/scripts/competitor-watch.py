@@ -654,16 +654,27 @@ def digest_message(agent_output, document):
         raise WatchError("Digest must contain 1 to 10000 characters")
     if re.search(r"!\[|<[^>]+>", message):
         raise WatchError("Images and HTML are not allowed in the digest")
+    url_pattern = r"https?://[^\s<>\"')\]]+"
     allowed = set()
-    for activity in document["projects"].values():
-        for entries in activity.values():
+    for project, activity in document["projects"].items():
+        for kind, entries in activity.items():
             for entry in entries:
                 allowed.add(entry["url"])
                 allowed.update(comment["url"] for comment in entry.get("comments", []))
                 allowed.update(note["url"] for note in entry.get("release_notes", []))
+                if kind == "releases" and project in REPOSITORIES:
+                    # Release notes can cite PRs merged before this reporting window.
+                    allowed.update(
+                        url
+                        for url in re.findall(url_pattern, entry.get("body") or "")
+                        if re.fullmatch(
+                            rf"https://github\.com/{re.escape(project)}/pull/[0-9]+",
+                            url,
+                        )
+                    )
     allowed.update(GNOME_WATCHED_URLS)
     message = normalize_freeipa_links(message, allowed)
-    urls = re.findall(r"https?://[^\s<>\"')\]]+", message)
+    urls = re.findall(url_pattern, message)
     markdown_links = re.findall(r"\]\(([^)\s]*)", message)
     if any(url not in allowed for url in urls + markdown_links):
         raise WatchError("Digest contains a link that was not in the collected sources")
