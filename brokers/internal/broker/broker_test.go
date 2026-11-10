@@ -825,7 +825,7 @@ func TestNewSessionRejectsConflictingLegacyCacheDuringMigration(t *testing.T) {
 
 	writeCache := func(dir, identityID, marker string) []string {
 		require.NoError(t, os.MkdirAll(dir, 0700), "Setup: creating a cache dir should not fail")
-		cached := generateCachedInfo(t, tokenOptions{})
+		cached := generateCachedInfo(t, tokenOptions{username: username})
 		cached.UserInfo.ProviderID = identityID
 		cached.Token.AccessToken = marker
 		tokenPath := filepath.Join(dir, "token.json")
@@ -947,6 +947,244 @@ func TestNewSessionRemovesUnsafeCacheSymlink(t *testing.T) {
 				"writing the token to the recovered cache path should succeed")
 		})
 	}
+}
+
+func TestNewSessionIgnoresStaleCompatibilitySymlinkAfterRename(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oldUsername     = "alice@old.example.com"
+		newUsername     = "alice@new.example.com"
+		aliceProviderID = "sub-alice"
+		bobProviderID   = "sub-bob"
+	)
+
+	tests := map[string]struct {
+		expectedProviderID string
+		accessTokenUser    info.User
+		wantAccess         string
+	}{
+		"Retired_alias_does_not_use_renamed_users_cache": {
+			accessTokenUser: info.User{Name: newUsername, ProviderID: aliceProviderID},
+			wantAccess:      broker.AuthDenied,
+		},
+		"Reassigned_username_with_expected_provider_ID": {
+			expectedProviderID: bobProviderID,
+			accessTokenUser:    info.User{Name: oldUsername, ProviderID: bobProviderID},
+			wantAccess:         broker.AuthGranted,
+		},
+		"Reassigned_username_without_expected_provider_ID": {
+			accessTokenUser: info.User{Name: oldUsername, ProviderID: bobProviderID},
+			wantAccess:      broker.AuthGranted,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			provider := &mockEntraAuthProvider{
+				MockProvider: &testutils.MockProvider{},
+				flowState:    &himmelblau.MFAFlowState{},
+				challengeInfo: &himmelblau.MFAChallengeInfo{
+					Message:           "Approve the sign-in request",
+					PollingIntervalMs: 1,
+					MaxPollAttempts:   1,
+				},
+				accessTokenUserInfo: &tc.accessTokenUser,
+				mfaTokenResult: newMFATokenResult(generateCachedInfo(t, tokenOptions{
+					username:   oldUsername,
+					providerID: aliceProviderID,
+					issuer:     defaultIssuerURL,
+				}).Token),
+			}
+			b := newBrokerForTests(t, &brokerForTestConfig{
+				Config:          broker.Config{DataDir: t.TempDir()},
+				allUsersAllowed: true,
+				provider:        provider,
+				issuerURL:       defaultIssuerURL,
+			})
+
+			usernameDir, err := b.UserDataDir(oldUsername)
+			require.NoError(t, err, "Setup: deriving the old username cache path should not fail")
+			aliceDir, err := b.UserDataDir(aliceProviderID)
+			require.NoError(t, err, "Setup: deriving the renamed user cache path should not fail")
+			require.NoError(t, os.MkdirAll(aliceDir, 0700), "Setup: creating the renamed user cache dir should not fail")
+			aliceToken := generateCachedInfo(t, tokenOptions{
+				username:   newUsername,
+				providerID: aliceProviderID,
+				issuer:     defaultIssuerURL,
+			})
+			require.NoError(t, token.CacheAuthInfo(filepath.Join(aliceDir, "token.json"), aliceToken),
+				"Setup: writing the renamed user token should not fail")
+			require.NoError(t, password.HashAndStorePassword("alice-password", filepath.Join(aliceDir, "password")),
+				"Setup: writing the renamed user password should not fail")
+			require.NoError(t, os.Symlink(aliceDir, usernameDir),
+				"Setup: creating the stale compatibility symlink should not fail")
+
+			sessionID, key, err := b.NewSession(oldUsername, "en", sessionmode.Login, tc.expectedProviderID)
+			require.NoError(t, err, "NewSession should ignore the stale compatibility symlink")
+			t.Cleanup(func() { require.NoError(t, b.EndSession(sessionID)) })
+
+			require.Equal(t, usernameDir, b.UserDataDirForSession(sessionID),
+				"the session should use a fresh username cache path")
+			_, lstatErr := os.Lstat(usernameDir)
+			require.ErrorIs(t, lstatErr, os.ErrNotExist, "the stale compatibility symlink should be removed")
+			requireAuthModes(t, b, sessionID, authmodes.DeviceQr)
+
+			advanceToEntraMFAWait(t, b, sessionID, key)
+			access, data, err := b.IsAuthenticated(sessionID, "{}")
+			require.NoError(t, err)
+
+			gotAliceToken, err := token.LoadAuthInfo(filepath.Join(aliceDir, "token.json"))
+			require.NoError(t, err, "the renamed user's cache should remain intact")
+			require.Equal(t, newUsername, gotAliceToken.UserInfo.Name)
+
+			if tc.wantAccess == broker.AuthDenied {
+				require.Equal(t, broker.AuthDenied, access)
+				require.Contains(t, data, oldUsername)
+				require.Contains(t, data, newUsername)
+				require.NoDirExists(t, usernameDir, "a denied stale alias must not create a username cache")
+				return
+			}
+
+			require.Equal(t, broker.AuthGranted, access, data)
+			bobDir, err := b.UserDataDir(bobProviderID)
+			require.NoError(t, err)
+			require.Equal(t, bobDir, b.UserDataDirForSession(sessionID),
+				"the reassigned user's session should use the new provider ID cache")
+			gotBobToken, err := token.LoadAuthInfo(filepath.Join(bobDir, "token.json"))
+			require.NoError(t, err)
+			require.Equal(t, oldUsername, gotBobToken.UserInfo.Name)
+			require.Equal(t, bobProviderID, gotBobToken.UserInfo.ProviderID)
+			target, err := filepath.EvalSymlinks(usernameDir)
+			require.NoError(t, err)
+			require.Equal(t, bobDir, target, "the reassigned username should point at the new provider ID cache")
+		})
+	}
+}
+
+func TestLegacySessionFollowsMatchingCompatibilitySymlinkForRename(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oldUsername = "alice@old.example.com"
+		newUsername = "alice@new.example.com"
+		providerID  = "sub-alice"
+	)
+
+	provider := &mockEntraAuthProvider{
+		MockProvider: &testutils.MockProvider{},
+		flowState:    &himmelblau.MFAFlowState{},
+		challengeInfo: &himmelblau.MFAChallengeInfo{
+			Message:           "Approve the sign-in request",
+			PollingIntervalMs: 1,
+			MaxPollAttempts:   1,
+		},
+		accessTokenUserInfo: &info.User{Name: newUsername, ProviderID: providerID},
+		mfaTokenResult: newMFATokenResult(generateCachedInfo(t, tokenOptions{
+			username:   oldUsername,
+			providerID: providerID,
+			issuer:     defaultIssuerURL,
+		}).Token),
+	}
+	b := newBrokerForTests(t, &brokerForTestConfig{
+		Config:          broker.Config{DataDir: t.TempDir()},
+		allUsersAllowed: true,
+		provider:        provider,
+		issuerURL:       defaultIssuerURL,
+	})
+
+	usernameDir, err := b.UserDataDir(oldUsername)
+	require.NoError(t, err, "Setup: deriving the old username cache path should not fail")
+	providerIDDir, err := b.UserDataDir(providerID)
+	require.NoError(t, err, "Setup: deriving the provider ID cache path should not fail")
+	require.NoError(t, os.MkdirAll(providerIDDir, 0700), "Setup: creating the provider ID cache dir should not fail")
+	cached := generateCachedInfo(t, tokenOptions{
+		username:   oldUsername,
+		providerID: providerID,
+		issuer:     defaultIssuerURL,
+	})
+	require.NoError(t, token.CacheAuthInfo(filepath.Join(providerIDDir, "token.json"), cached),
+		"Setup: writing the cached token should not fail")
+	require.NoError(t, os.Symlink(providerIDDir, usernameDir),
+		"Setup: creating the compatibility symlink should not fail")
+
+	// A legacy session without an expected provider ID trusts a matching cache,
+	// so the rename at the IdP can still succeed.
+	sessionID, key, err := b.NewSession(oldUsername, "en", sessionmode.Login, "")
+	require.NoError(t, err, "NewSession should follow the matching compatibility symlink")
+	t.Cleanup(func() { require.NoError(t, b.EndSession(sessionID)) })
+	require.Equal(t, providerIDDir, b.UserDataDirForSession(sessionID),
+		"the session should resolve to the provider ID cache")
+
+	advanceToEntraMFAWait(t, b, sessionID, key)
+	access, data, err := b.IsAuthenticated(sessionID, "{}")
+	require.NoError(t, err)
+	require.Equal(t, broker.AuthGranted, access, data)
+
+	gotToken, err := token.LoadAuthInfo(filepath.Join(providerIDDir, "token.json"))
+	require.NoError(t, err)
+	require.Equal(t, newUsername, gotToken.UserInfo.Name)
+	require.Equal(t, providerID, gotToken.UserInfo.ProviderID)
+
+	_, lstatErr := os.Lstat(usernameDir)
+	require.ErrorIs(t, lstatErr, os.ErrNotExist, "the old username symlink should be removed after the rename")
+	newUsernameDir, err := b.UserDataDir(newUsername)
+	require.NoError(t, err)
+	target, err := filepath.EvalSymlinks(newUsernameDir)
+	require.NoError(t, err)
+	require.Equal(t, providerIDDir, target, "the new username should point at the provider ID cache")
+}
+
+func TestNewSessionReplacesStaleCompatibilitySymlinkForReassignedUsername(t *testing.T) {
+	t.Parallel()
+
+	const (
+		username        = "alice@example.com"
+		renamedUsername = "alice.renamed@example.com"
+		oldProviderID   = "sub-alice"
+		newProviderID   = "sub-bob"
+	)
+
+	b := newBrokerForTests(t, &brokerForTestConfig{issuerURL: defaultIssuerURL})
+	usernameDir, err := b.UserDataDir(username)
+	require.NoError(t, err, "Setup: deriving the username cache path should not fail")
+	oldDir, err := b.UserDataDir(oldProviderID)
+	require.NoError(t, err, "Setup: deriving the old provider ID cache path should not fail")
+	newDir, err := b.UserDataDir(newProviderID)
+	require.NoError(t, err, "Setup: deriving the new provider ID cache path should not fail")
+	require.NoError(t, os.MkdirAll(oldDir, 0700), "Setup: creating the old provider ID cache dir should not fail")
+	require.NoError(t, os.MkdirAll(newDir, 0700), "Setup: creating the new provider ID cache dir should not fail")
+
+	oldToken := generateCachedInfo(t, tokenOptions{
+		username:   renamedUsername,
+		providerID: oldProviderID,
+		issuer:     defaultIssuerURL,
+	})
+	require.NoError(t, token.CacheAuthInfo(filepath.Join(oldDir, "token.json"), oldToken),
+		"Setup: writing the old provider ID token should not fail")
+	newToken := generateCachedInfo(t, tokenOptions{
+		username:   username,
+		providerID: newProviderID,
+		issuer:     defaultIssuerURL,
+	})
+	require.NoError(t, token.CacheAuthInfo(filepath.Join(newDir, "token.json"), newToken),
+		"Setup: writing the new provider ID token should not fail")
+	require.NoError(t, os.Symlink(oldDir, usernameDir),
+		"Setup: creating the stale compatibility symlink should not fail")
+
+	sessionID, _, err := b.NewSession(username, "en", sessionmode.Login, newProviderID)
+	require.NoError(t, err, "NewSession should replace the stale compatibility symlink")
+	t.Cleanup(func() { require.NoError(t, b.EndSession(sessionID)) })
+	require.Equal(t, newDir, b.UserDataDirForSession(sessionID),
+		"the session should use the new provider ID cache")
+
+	target, err := filepath.EvalSymlinks(usernameDir)
+	require.NoError(t, err)
+	require.Equal(t, newDir, target, "the compatibility symlink should point at the new provider ID cache")
+	gotOldToken, err := token.LoadAuthInfo(filepath.Join(oldDir, "token.json"))
+	require.NoError(t, err, "the old provider ID cache should remain intact")
+	require.Equal(t, renamedUsername, gotOldToken.UserInfo.Name)
 }
 
 var supportedUILayouts = map[string]map[string]string{
@@ -1367,6 +1605,7 @@ func TestIsAuthenticated(t *testing.T) {
 		sessionMode                        string
 		sessionOffline                     bool
 		username                           string
+		sessionProviderID                  string
 		forceAccessCheckWithProvider       bool
 		userDoesNotBecomeOwner             bool
 		allUsersAllowed                    bool
@@ -1738,8 +1977,12 @@ func TestIsAuthenticated(t *testing.T) {
 		},
 		"Error_when_empty_secret_is_provided_for_local_password":  {firstSecret: "-", wantSecondCall: true, secondSecret: "-"},
 		"Error_when_mode_is_newpassword_and_session_has_no_token": {firstMode: authmodes.NewPassword},
-		// This test case also tests that errors with double quotes are marshaled to JSON correctly.
-		"Error_when_selected_username_does_not_match_the_provider_one": {username: "not-matching", firstSecret: "-"},
+		"Authenticated_username_may_differ_from_selected_username": {
+			username:          "not-matching",
+			sessionProviderID: "test-user-id",
+			firstSecret:       "-",
+			wantSecondCall:    true,
+		},
 		"Error_when_user_is_disabled_and_session_is_offline": {
 			firstMode:      authmodes.Password,
 			token:          &tokenOptions{userIsDisabled: true},
@@ -1929,7 +2172,13 @@ func TestIsAuthenticated(t *testing.T) {
 			}
 			b := newBrokerForTests(t, cfg)
 
-			sessionID, key := newSessionForTests(t, b, tc.username, tc.sessionMode)
+			var sessionID, key string
+			if tc.sessionProviderID == "" {
+				sessionID, key = newSessionForTests(t, b, tc.username, tc.sessionMode)
+			} else {
+				sessionID, key, err = b.NewSession(tc.username, "some lang", tc.sessionMode, tc.sessionProviderID)
+				require.NoError(t, err, "Setup: NewSession should not have returned an error")
+			}
 
 			if tc.token != nil {
 				generateAndStoreCachedInfo(t, *tc.token, b.TokenPathForSession(sessionID))
@@ -4727,12 +4976,10 @@ func TestIsAuthenticatedPasswordEntraTokenRefreshPreservesRotationOnUserInfoErro
 		"a local user-info failure must not discard an already-rotated refresh token")
 }
 
-// TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch verifies
-// that if the refreshed Entra password token's identity no longer matches the
-// session's username, the returning login is denied — mirroring the username
-// cross-check that the device-auth refresh path (getUserInfo) performs on every
-// refresh, and that the Entra password flow itself performs on first login.
-func TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch(t *testing.T) {
+// TestIsAuthenticatedPasswordEntraTokenRefreshAllowsUsernameChange verifies
+// that a refreshed Entra token can return the same provider identity under a
+// new username.
+func TestIsAuthenticatedPasswordEntraTokenRefreshAllowsUsernameChange(t *testing.T) {
 	t.Parallel()
 
 	const correctPassword = "password"
@@ -4741,7 +4988,7 @@ func TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch(t *tes
 			return []info.Group{{Name: "remote-group"}}, nil
 		}},
 		refreshResult:       &oauth2.Token{AccessToken: "new-access-token", RefreshToken: "new-refresh-token"},
-		accessTokenUserInfo: &info.User{Name: "someone-else@email.com", ProviderID: "saved-user-id"},
+		accessTokenUserInfo: &info.User{Name: "renamed-user@email.com", ProviderID: "saved-user-id"},
 	}
 
 	b := newBrokerForTests(t, &brokerForTestConfig{
@@ -4752,7 +4999,8 @@ func TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch(t *tes
 		issuerURL:             defaultIssuerURL,
 	})
 
-	sessionID, key := newSessionForTests(t, b, "test-user@email.com", sessionmode.Login)
+	sessionID, key, err := b.NewSession("test-user@email.com", "some lang", sessionmode.Login, "saved-user-id")
+	require.NoError(t, err)
 	generateAndStoreCachedInfo(t, tokenOptions{
 		obtainedViaEntraAuth: true,
 		providerID:           "saved-user-id",
@@ -4763,13 +5011,15 @@ func TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch(t *tes
 	authData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, correctPassword, key))
 	access, _, err := b.IsAuthenticated(sessionID, authData)
 	require.NoError(t, err)
-	require.Equal(t, broker.AuthDenied, access,
-		"a refreshed token whose identity no longer matches the session's username must deny the returning login")
+	require.Equal(t, broker.AuthGranted, access,
+		"a refreshed token with the same provider ID should allow a changed username")
 
 	cached, err := token.LoadAuthInfo(b.TokenPathForSession(sessionID))
 	require.NoError(t, err)
 	require.Equal(t, "new-refresh-token", cached.Token.RefreshToken,
-		"a local username verification failure must not discard an already-rotated refresh token")
+		"the refreshed token should be cached")
+	require.Equal(t, "renamed-user@email.com", cached.UserInfo.Name)
+	require.Equal(t, "saved-user-id", cached.UserInfo.ProviderID)
 }
 
 // TestDeviceAuthClearsDeviceRegistrationDataWhenRegistrationDisabled verifies that
@@ -5790,6 +6040,43 @@ func TestIsAuthenticatedEntraAuthFallsBackToEmailClaim(t *testing.T) {
 	require.Equal(t, broker.AuthGranted, access, "email claim should satisfy the user identity when preferred_username is absent")
 }
 
+func TestFirstSSHLoginRejectsUsernameMismatchWithoutBoundProviderID(t *testing.T) {
+	t.Parallel()
+
+	const (
+		requestedUsername       = "alice@allowed.example"
+		authenticatedUsername   = "alice@blocked.example"
+		authenticatedProviderID = "new-provider-id"
+	)
+	b := newBrokerForTests(t, &brokerForTestConfig{
+		allowedSSHSuffixes: []string{"@allowed.example"},
+		allUsersAllowed:    true,
+		tokenHandlerOptions: &testutils.TokenHandlerOptions{
+			IDTokenClaims: []map[string]interface{}{
+				{
+					"sub":                authenticatedProviderID,
+					"email":              authenticatedUsername,
+					"preferred_username": authenticatedUsername,
+				},
+			},
+		},
+	})
+
+	precheckedUser, err := b.UserPreCheck(requestedUsername)
+	require.NoError(t, err)
+	require.NotEmpty(t, precheckedUser, "the requested username should pass the first-auth SSH suffix check")
+
+	sessionID, _ := newSessionForTests(t, b, requestedUsername, sessionmode.Login)
+	t.Cleanup(func() { require.NoError(t, b.EndSession(sessionID)) })
+	updateAuthModes(t, b, sessionID, authmodes.Device)
+
+	access, data, err := b.IsAuthenticated(sessionID, "{}")
+	require.NoError(t, err)
+	require.Equal(t, broker.AuthDenied, access)
+	require.Contains(t, data, requestedUsername)
+	require.Contains(t, data, authenticatedUsername)
+}
+
 func TestUserPreCheck(t *testing.T) {
 	t.Parallel()
 
@@ -6135,9 +6422,8 @@ func runDeviceAuthAndNewPassword(t *testing.T, b *broker.Broker, sessionID, key,
 // a compatibility symlink left at the username path.
 //
 // The mock provider's live ID token is fixed to email "test-user@email.com" and sub
-// "test-user-id", and VerifyUsername requires the session username to match that email,
-// so the session uses that username; the pre-existing provider ID directory standing in
-// for the prior login is what exercises the redirect.
+// "test-user-id"; the pre-existing provider ID directory standing in for the prior
+// login is what exercises the redirect.
 func TestDeviceAuthRedirectsToExistingProviderIDDir(t *testing.T) {
 	t.Parallel()
 
@@ -6274,16 +6560,16 @@ func TestOfflineLoginCacheDirectoryResolution(t *testing.T) {
 			switch {
 			case tc.alreadyMigrated:
 				require.NoError(t, os.MkdirAll(providerIDDir, 0700), "Setup: creating the provider ID dir")
-				generateAndStoreCachedInfo(t, tokenOptions{providerID: providerID}, filepath.Join(providerIDDir, "token.json"))
+				generateAndStoreCachedInfo(t, tokenOptions{username: username, providerID: providerID}, filepath.Join(providerIDDir, "token.json"))
 				require.NoError(t, os.Symlink(providerIDDir, usernameDir), "Setup: creating the compatibility symlink")
 			case tc.legacyDirWithProviderID:
 				require.NoError(t, os.MkdirAll(usernameDir, 0700), "Setup: creating the legacy username dir")
 				// generateCachedInfo stores a token whose ProviderID is "saved-user-id".
-				generateAndStoreCachedInfo(t, tokenOptions{providerID: providerID}, filepath.Join(usernameDir, "token.json"))
+				generateAndStoreCachedInfo(t, tokenOptions{username: username, providerID: providerID}, filepath.Join(usernameDir, "token.json"))
 			case tc.legacyDirWithoutProviderID:
 				require.NoError(t, os.MkdirAll(usernameDir, 0700), "Setup: creating the legacy username dir")
 				// A valid legacy token without a stored provider ID cannot be migrated offline.
-				cached := generateCachedInfo(t, tokenOptions{})
+				cached := generateCachedInfo(t, tokenOptions{username: username})
 				cached.UserInfo.ProviderID = ""
 				require.NoError(t, token.CacheAuthInfo(filepath.Join(usernameDir, "token.json"), cached),
 					"Setup: writing the legacy token without a provider ID")
@@ -7217,12 +7503,9 @@ func TestIsAuthenticatedEntraAuthUsesAccessTokenIdentity(t *testing.T) {
 	require.Equal(t, "access-token-user-id", cached.UserInfo.ProviderID)
 }
 
-// TestIsAuthenticatedEntraAuthDeniesOnUsernameMismatch verifies the first-login
-// identity cross-check: when the access-token identity does not match the
-// username the user authenticated as, VerifyUsername fails and the login is
-// denied. This is the first-login counterpart to the refresh-path mismatch test
-// (TestIsAuthenticatedPasswordEntraTokenRefreshDeniesOnUsernameMismatch).
-func TestIsAuthenticatedEntraAuthDeniesOnUsernameMismatch(t *testing.T) {
+// TestIsAuthenticatedEntraAuthAllowsUsernameChange verifies that an Entra access
+// token can return the same provider identity under a new username.
+func TestIsAuthenticatedEntraAuthAllowsUsernameChange(t *testing.T) {
 	t.Parallel()
 
 	username := "test-user@email.com"
@@ -7235,7 +7518,7 @@ func TestIsAuthenticatedEntraAuthDeniesOnUsernameMismatch(t *testing.T) {
 			PollingIntervalMs: 1,
 			MaxPollAttempts:   1,
 		},
-		accessTokenUserInfo: &info.User{Name: "someone-else@email.com", ProviderID: "different-user-id"},
+		accessTokenUserInfo: &info.User{Name: "renamed-user@email.com", ProviderID: "saved-user-id"},
 		mfaTokenResult:      newMFATokenResult(mfaAuthInfo.Token),
 	}
 
@@ -7247,13 +7530,55 @@ func TestIsAuthenticatedEntraAuthDeniesOnUsernameMismatch(t *testing.T) {
 		issuerURL:             defaultIssuerURL,
 	})
 
-	sessionID, key := newSessionForTests(t, b, username, sessionmode.Login)
+	sessionID, key, err := b.NewSession(username, "some lang", sessionmode.Login, "saved-user-id")
+	require.NoError(t, err)
 	advanceToEntraMFAWait(t, b, sessionID, key)
 
 	access, _, err := b.IsAuthenticated(sessionID, "{}")
 	require.NoError(t, err)
-	require.Equal(t, broker.AuthDenied, access,
-		"a first-login MFA access token whose identity does not match the session username must be denied")
+	require.Equal(t, broker.AuthGranted, access,
+		"a changed username should be accepted when the session is bound to the same provider ID")
+
+	cached, err := token.LoadAuthInfo(b.TokenPathForSession(sessionID))
+	require.NoError(t, err)
+	require.Equal(t, "renamed-user@email.com", cached.UserInfo.Name)
+	require.Equal(t, "saved-user-id", cached.UserInfo.ProviderID)
+}
+
+func TestIsAuthenticatedEntraAuthRejectsUsernameChangeWithoutBoundProviderID(t *testing.T) {
+	t.Parallel()
+
+	username := "test-user@email.com"
+	mfaAuthInfo := generateCachedInfo(t, tokenOptions{username: username, issuer: defaultIssuerURL})
+	provider := &mockEntraAuthProvider{
+		MockProvider: &testutils.MockProvider{},
+		flowState:    &himmelblau.MFAFlowState{},
+		challengeInfo: &himmelblau.MFAChallengeInfo{
+			Message:           "Approve the sign-in request",
+			PollingIntervalMs: 1,
+			MaxPollAttempts:   1,
+		},
+		accessTokenUserInfo: &info.User{Name: "renamed-user@email.com", ProviderID: "new-provider-id"},
+		mfaTokenResult:      newMFATokenResult(mfaAuthInfo.Token),
+	}
+
+	b := newBrokerForTests(t, &brokerForTestConfig{
+		Config:          broker.Config{DataDir: t.TempDir()},
+		allUsersAllowed: true,
+		provider:        provider,
+		issuerURL:       defaultIssuerURL,
+	})
+
+	sessionID, key := newSessionForTests(t, b, username, sessionmode.Login)
+	advanceToEntraMFAWait(t, b, sessionID, key)
+
+	access, data, err := b.IsAuthenticated(sessionID, "{}")
+	require.NoError(t, err)
+	require.Equal(t, broker.AuthDenied, access)
+	require.Contains(t, data, username)
+	require.Contains(t, data, "renamed-user@email.com")
+	require.NoFileExists(t, b.TokenPathForSession(sessionID),
+		"a username mismatch must be rejected before caching a first-login token")
 }
 
 // TestIsAuthenticatedEntraAuthDenialsDoNotCachePassword verifies that an Entra MFA
