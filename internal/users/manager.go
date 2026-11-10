@@ -44,9 +44,8 @@ var DefaultConfig = Config{
 
 // Manager is the manager for any user related operation.
 type Manager struct {
-	// userManagementMu must be used to protect all the operations in which we
-	// do users registration to the DB, to ensure that concurrent goroutines may
-	// not falsify the checks we are performing (such as the users existence).
+	// userManagementMu protects user registration and updates, as well as lock
+	// state changes that must be serialized with authenticated updates.
 	userManagementMu sync.Mutex
 
 	db             *db.Manager
@@ -54,6 +53,9 @@ type Manager struct {
 	preAuthRecords *tempentries.PreAuthUserRecords
 	idGenerator    IDGeneratorIface
 }
+
+// ErrUserLocked is returned when an authenticated update targets a locked user.
+var ErrUserLocked = errors.New("user is locked")
 
 type options struct {
 	idGenerator  IDGeneratorIface
@@ -151,15 +153,15 @@ func NewManager(config Config, dbDir string, args ...Option) (m *Manager, err er
 	}
 	for uid, loginName := range m.preAuthRecords.ReservedUsers() {
 		if user, err := m.db.UserByID(uid); err == nil {
-			if user.Name == loginName {
+			if preAuthMatchesUser(loginName, uid, user) {
 				if err := m.preAuthRecords.MarkCompleted(uid); err != nil {
 					_ = m.Stop()
 					return nil, err
 				}
 			} else {
 				log.Warningf(context.Background(),
-					"Pre-auth UID %d for %q is already owned by %q; keeping reservation pinned",
-					uid, loginName, user.Name)
+					"Pre-auth reservation for %q (UID and GID %d) does not match stored user %q (GID %d); keeping reservation pinned",
+					loginName, uid, user.Name, user.GID)
 			}
 		} else if !errors.Is(err, db.NoDataFoundError{}) {
 			_ = m.Stop()
@@ -176,7 +178,23 @@ func (m *Manager) Stop() error {
 }
 
 // UpdateUser updates the user information in the db.
-func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
+// It permits updates to locked accounts. Use UpdateAuthenticatedUser after authentication.
+func (m *Manager) UpdateUser(u types.UserInfo) error {
+	return m.updateUser(&u, false)
+}
+
+// UpdateAuthenticatedUser updates user information after authentication and
+// verifies that the account is not locked. Before writing, it rechecks the
+// identity and lock state while holding the user-management lock.
+// It returns the selected account.
+func (m *Manager) UpdateAuthenticatedUser(u types.UserInfo) (types.UserInfo, error) {
+	if err := m.updateUser(&u, true); err != nil {
+		return types.UserInfo{}, err
+	}
+	return u, nil
+}
+
+func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	defer decorate.OnError(&err, "failed to update user %q", u.Name)
 
 	log.Debugf(context.TODO(), "Updating user %q", u.Name)
@@ -184,76 +202,103 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 	if u.Name == "" {
 		return errors.New("empty username")
 	}
-	if u.ProviderID != "" && u.BrokerID == "" {
-		return fmt.Errorf("provider ID for user %q is not scoped by a broker ID", u.Name)
+	request := *u
+	request.Name = strings.ToLower(request.Name)
+	request.ProviderUsername = strings.ToLower(request.ProviderUsername)
+	if request.ProviderID != "" && request.BrokerID == "" {
+		return fmt.Errorf("provider ID for user %q is not scoped by a broker ID", request.Name)
 	}
-
-	// Try to resolve the user's stable identity via broker-scoped provider ID (sub/oid). If found under
-	// a different name, this is an email change at the IdP: use the old DB name as
-	// the lookup key for the "existing user" checks, then let the update rename it.
-	lookupName := u.Name
-	if u.BrokerID != "" && u.ProviderID != "" {
-		providerIDMatch, providerIDErr := m.db.UserByProviderID(u.BrokerID, u.ProviderID)
-		if providerIDErr != nil && !errors.Is(providerIDErr, db.NoDataFoundError{}) {
-			return fmt.Errorf("failed to look up user by provider ID: %w", providerIDErr)
-		}
-		if providerIDErr == nil && providerIDMatch.Name != u.Name {
-			log.Noticef(context.TODO(), "User identified by broker ID %q and provider ID %q: username changed from %q to %q",
-				u.BrokerID, u.ProviderID, providerIDMatch.Name, u.Name)
-			lookupName = providerIDMatch.Name
-		}
-	}
-
-	// Prepend the user private group
-	u.Groups = append([]types.GroupInfo{{Name: u.Name, UGID: u.Name}}, u.Groups...)
-	userPrivateGroup := &u.Groups[0]
 
 	var oldUserInfo *types.UserInfo
+	var oldRow db.UserRow
 	var pendingDiffs []string
-	checkUserNeedsUpdate := func() (needsUpdate bool, err error) {
-		// Check if the user already exists in the database.
-		oldUserInfo, err = m.getOldUserInfoFromDB(lookupName)
+	var conflictingProviderUsernameOwner string
+	reportProviderUsernameConflict := func() {
+		if conflictingProviderUsernameOwner == "" {
+			return
+		}
+		log.Warningf(context.Background(),
+			"Not updating provider username for user %q to %q because it is already used by user %q; keeping %q",
+			u.Name, request.ProviderUsername, conflictingProviderUsernameOwner, u.ProviderUsername)
+	}
+	checkUserNeedsUpdate := func(underLock bool) (bool, error) {
+		*u = request
+		pendingDiffs = nil
+
+		selected, conflictingOwner, err := m.resolveIdentity(
+			request.Name, request.BrokerID, request.ProviderID, request.ProviderUsername, request.Name)
 		if err != nil {
 			return false, err
 		}
+		conflictingProviderUsernameOwner = conflictingOwner
+		if selected.Name != "" {
+			u.Name = selected.Name
+		}
+
+		log.Debugf(context.TODO(), "Loading profile for selected user %q", u.Name)
+		var row db.UserRow
+		row, oldUserInfo, err = m.getOldUserInfoFromDB(u.Name)
+		oldRow = row
+		if err != nil {
+			return false, err
+		}
+		// The unlocked selection may have raced with an update. Only a row
+		// with the same identity and lock state can justify skipping the write.
+		if loginIdentityFromUserRow(row) != selected {
+			if underLock {
+				return false, fmt.Errorf("identity of user %q changed while loading their profile", u.Name)
+			}
+			return true, nil
+		}
+		if rejectLocked && row.Locked {
+			return false, fmt.Errorf("user %q is locked: %w", row.Name, ErrUserLocked)
+		}
+
+		u.Groups = append([]types.GroupInfo{{Name: u.Name, UGID: u.Name}}, request.Groups...)
 		if oldUserInfo == nil {
-			// A brand new user authenticated by a broker must come with a stable provider
-			// identifier so we can reliably re-identify them across username changes at the IdP.
-			if u.BrokerID != "" && u.ProviderID == "" {
+			if u.ProviderUsername == "" {
+				u.ProviderUsername = request.Name
+			}
+			if u.BrokerID != "" && u.RequireStableProviderIDForNewUsers && u.ProviderID == "" {
 				return false, fmt.Errorf("broker %q did not provide a provider ID for new user %q; the broker may need to be updated to a version that identifies users by a stable provider ID", u.BrokerID, u.Name)
 			}
 			return true, nil
 		}
-		if oldUserInfo.BrokerID != "" && u.BrokerID != "" && oldUserInfo.BrokerID != u.BrokerID {
-			// The broker ID scopes the stored provider ID and must not change once set: a user
-			// is bound to the broker they first authenticated with.
-			return false, fmt.Errorf("user %q is already bound to broker %q and cannot authenticate with broker %q",
-				u.Name, oldUserInfo.BrokerID, u.BrokerID)
+		u.UID = row.UID
+		if u.ProviderUsername == "" {
+			u.ProviderUsername = oldUserInfo.ProviderUsername
+			if u.ProviderUsername == "" {
+				u.ProviderUsername = oldUserInfo.Name
+			}
 		}
-		if oldUserInfo.ProviderID != "" && u.ProviderID != "" && oldUserInfo.ProviderID != u.ProviderID {
-			return false, fmt.Errorf("user %q is already bound to a different provider ID; contact your administrator", u.Name)
+		if conflictingProviderUsernameOwner != "" {
+			u.ProviderUsername = oldUserInfo.ProviderUsername
+			if u.ProviderUsername == "" {
+				u.ProviderUsername = oldUserInfo.Name
+			}
 		}
-		if oldUserInfo.BrokerID != "" {
-			// The broker ID scopes the stored provider ID and should not change after it is set.
-			u.BrokerID = oldUserInfo.BrokerID
+		// An older daemon can create an exact Unix name that shadows another
+		// account's alias. Keep both identities without trying to claim it.
+		if u.ProviderUsername == u.Name {
+			conflict, err := m.db.UserLoginNameConflict(u.Name, u.UID)
+			if err != nil {
+				return false, err
+			}
+			if conflict != "" {
+				u.ProviderUsername = oldUserInfo.ProviderUsername
+			}
 		}
-		if oldUserInfo.BrokerID == "" && u.BrokerID != "" {
-			// First login after migration: persist broker ID in DB.
-			return true, nil
+		// Keep stored bindings if the request omits them.
+		if u.BrokerID == "" {
+			u.BrokerID = row.BrokerID
 		}
-		if oldUserInfo.ProviderID != "" && u.ProviderID == "" {
-			// Preserve already-recorded stable identity when brokers don't provide it (v2).
-			u.ProviderID = oldUserInfo.ProviderID
+		if u.ProviderID == "" {
+			u.ProviderID = row.ProviderID
 		}
-		if oldUserInfo.ProviderID == "" && u.ProviderID != "" {
-			// First login after migration: persist provider ID in DB.
-			return true, nil
+		pendingDiffs = diffNormalizedUserInfo(*u, *oldUserInfo)
+		if u.BrokerID != row.BrokerID || u.ProviderID != row.ProviderID {
+			pendingDiffs = append(pendingDiffs, "broker binding changed")
 		}
-		if lookupName != u.Name {
-			// Username changed (provider-ID matched rename): always trigger an update.
-			return true, nil
-		}
-		pendingDiffs = diffNormalizedUserInfo(u, *oldUserInfo)
 		if len(pendingDiffs) == 0 {
 			log.Debugf(context.TODO(), "User %q in database is up to date with current user info", u.Name)
 			return false, nil
@@ -262,23 +307,27 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 		return true, nil
 	}
 
-	// Do a first check before locking, so that if the user is already there and
-	// matches the DB entry, we can avoid any kind of locking (and so being
-	// blocked by other pre-auth users that may try to login meanwhile).
-	needsUpdate, err := checkUserNeedsUpdate()
-	if !needsUpdate || err != nil {
-		// The user is up to date, or an error occurred.
+	// Avoid waiting on registration when nothing changed.
+	needsUpdate, err := checkUserNeedsUpdate(false)
+	if err != nil {
 		return err
+	}
+	if !needsUpdate {
+		reportProviderUsernameConflict()
+		return nil
 	}
 
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	// Now that we're locked, check again if meanwhile some other request
-	// created the same user, if not we can do all the kinds of locking since
-	// we're sure that the user needs to be added or updated in the database.
-	if needsUpdate, err := checkUserNeedsUpdate(); !needsUpdate || err != nil {
+	// Recheck the identity and lock state under the mutex before any write.
+	needsUpdate, err = checkUserNeedsUpdate(true)
+	if err != nil {
 		return err
+	}
+	reportProviderUsernameConflict()
+	if !needsUpdate {
+		return nil
 	}
 
 	if oldUserInfo == nil {
@@ -293,30 +342,45 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 	}
 	defer func() { err = errors.Join(err, unlockEntries()) }()
 
-	var completePreauth func() error
-	var accountSaved bool
-	defer func() {
-		if accountSaved && completePreauth != nil {
-			err = errors.Join(err, completePreauth())
+	// Keep the UID and private-group GID reserved through group allocation.
+	var savedUser db.UserRow
+	var canonicalPreAuthUID, providerPreAuthUID uint32
+	for i, name := range [...]string{u.Name, u.ProviderUsername} {
+		if i == 1 && (name == "" || name == u.Name) {
+			continue
 		}
-	}()
-	if oldUserInfo != nil {
-		// The user already exists in the database, use the existing UID to avoid permission issues.
-		u.UID = oldUserInfo.UID
-	} else {
-		preauthUID, release, cleanup, err := m.preAuthRecords.HoldUser(u.Name)
-		if err != nil && !errors.Is(err, tempentries.NoDataFoundError{}) {
+		uid, release, complete, holdErr := m.preAuthRecords.HoldUser(name)
+		if errors.Is(holdErr, tempentries.NoDataFoundError{}) {
+			continue
+		}
+		if holdErr != nil {
+			return holdErr
+		}
+		defer func() {
+			if preAuthMatchesUser(name, uid, savedUser) {
+				err = errors.Join(err, complete())
+			}
+			release()
+		}()
+		if oldUserInfo != nil {
+			// Existing users keep their stored UID.
+			continue
+		}
+		if existing, err := m.db.UserByID(uid); err == nil && existing.Name != u.Name {
+			return fmt.Errorf("pre-auth UID %d for %q is already assigned to %q", uid, name, existing.Name)
+		} else if err != nil && !errors.Is(err, db.NoDataFoundError{}) {
 			return err
 		}
-		if preauthUID != 0 {
-			defer release()
-			if existing, err := m.db.UserByID(preauthUID); err == nil && existing.Name != u.Name {
-				return fmt.Errorf("pre-auth UID %d for %q is already assigned to %q", preauthUID, u.Name, existing.Name)
-			} else if err != nil && !errors.Is(err, db.NoDataFoundError{}) {
-				return err
-			}
-			u.UID = preauthUID
-			completePreauth = cleanup
+		if i == 0 {
+			canonicalPreAuthUID = uid
+		} else {
+			providerPreAuthUID = uid
+		}
+	}
+
+	if oldUserInfo == nil {
+		if canonicalPreAuthUID != 0 {
+			u.UID = canonicalPreAuthUID
 		} else {
 			unique, err := lockedEntries.IsUniqueUserName(u.Name)
 			if err != nil {
@@ -327,19 +391,77 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 				return fmt.Errorf("another system user exists with %q name", u.Name)
 			}
 
-			var cleanupUID func()
-			u.UID, cleanupUID, err = m.idGenerator.GenerateUID(lockedEntries, m)
-			if err != nil {
-				return err
+			if providerPreAuthUID != 0 {
+				u.UID = providerPreAuthUID
+				log.Debugf(context.Background(), "Using pre-auth UID %d for user %q", u.UID, u.Name)
+			} else {
+				var cleanupUID func()
+				u.UID, cleanupUID, err = m.idGenerator.GenerateUID(lockedEntries, m)
+				if err != nil {
+					return err
+				}
+				defer cleanupUID()
+				log.Debugf(context.Background(), "Using new UID %d for user %q", u.UID, u.Name)
 			}
-			defer cleanupUID()
-			log.Debugf(context.Background(), "Using new UID %d for user %q", u.UID, u.Name)
+		}
+	}
+
+	var loginNames []string
+	if oldUserInfo == nil {
+		loginNames = append(loginNames, u.Name)
+	}
+	loginNames = append(loginNames, u.ProviderUsername)
+	for _, name := range loginNames {
+		// A downgraded daemon may create a Unix name that shadows an existing alias.
+		if name == "" || (oldUserInfo != nil && name == oldUserInfo.ProviderUsername) {
+			continue
+		}
+		conflict, err := m.db.UserLoginNameConflict(name, u.UID)
+		if err != nil {
+			return fmt.Errorf("failed to check login name %q: %w", name, err)
+		}
+		if conflict != "" {
+			return fmt.Errorf("login name %q is already in use by user %q", name, conflict)
+		}
+	}
+	if u.ProviderUsername != "" && u.ProviderUsername != u.Name &&
+		(oldUserInfo == nil || oldUserInfo.ProviderUsername != u.ProviderUsername) {
+		unique, err := lockedEntries.IsUniqueUserName(u.ProviderUsername)
+		if err != nil {
+			return err
+		}
+		if !unique {
+			if oldUserInfo == nil {
+				return fmt.Errorf("provider username %q is already used by a system user", u.ProviderUsername)
+			}
+			keptUsername := oldUserInfo.ProviderUsername
+			if keptUsername == "" {
+				// A downgraded daemon may have used the old Unix name as
+				// another account's alias; keep the empty alias instead.
+				conflict, err := m.db.UserLoginNameConflict(oldUserInfo.Name, u.UID)
+				if err != nil {
+					return err
+				}
+				if conflict == "" {
+					keptUsername = oldUserInfo.Name
+				}
+			}
+			log.Warningf(context.Background(),
+				"Not updating provider username for user %q to %q because it is already used by a system user; keeping %q",
+				u.Name, u.ProviderUsername, keptUsername)
+			u.ProviderUsername = keptUsername
+			// Recompute pending diffs: if only the rejected alias differed, skip writing.
+			if len(diffNormalizedUserInfo(*u, *oldUserInfo)) == 0 &&
+				u.BrokerID == oldRow.BrokerID && u.ProviderID == oldRow.ProviderID {
+				return nil
+			}
 		}
 	}
 
 	var groupRows []db.GroupRow
 	var localGroups []string
 	var newGroups []types.GroupInfo
+	userPrivateGroup := &u.Groups[0]
 	for i := range u.Groups {
 		g := &u.Groups[i]
 		if g.Name == "" {
@@ -421,25 +543,16 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 		}
 	}
 
-	userRow := db.NewUserRow(u.Name, u.UID, *userPrivateGroup.GID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.ProviderID, u.Name)
+	userRow := db.NewUserRow(u.Name, u.UID, *userPrivateGroup.GID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.ProviderID, u.ProviderUsername)
 
 	if err = m.db.UpdateUserEntry(userRow, groupRows, localGroups); err != nil {
 		return err
 	}
-	accountSaved = true
+	savedUser = userRow
 
 	// Update local groups.
 	if err := localentries.UpdateGroups(lockedEntries, u.Name, localGroups, oldLocalGroups); err != nil {
 		return err
-	}
-
-	// If the username changed (provider-ID matched rename), remove the old username from its local
-	// groups. This runs only after the database update has succeeded, so a failed rename (e.g. the
-	// new name collides with another user) cannot strip the still-existing old user from its groups.
-	if oldUserInfo != nil && lookupName != u.Name && len(oldLocalGroups) > 0 {
-		if err := localentries.UpdateGroups(lockedEntries, lookupName, nil, oldLocalGroups); err != nil {
-			return fmt.Errorf("failed to remove old username %q from local groups: %w", lookupName, err)
-		}
 	}
 
 	if err = checkHomeDirOwner(userRow.Dir, userRow.UID, userRow.GID); err != nil {
@@ -449,17 +562,16 @@ func (m *Manager) UpdateUser(u types.UserInfo) (err error) {
 	return nil
 }
 
-func (m *Manager) getOldUserInfoFromDB(name string) (oldUserInfo *types.UserInfo, err error) {
+func (m *Manager) getOldUserInfoFromDB(name string) (db.UserRow, *types.UserInfo, error) {
 	oldUser, oldGroups, oldLocalGroups, err := m.db.UserWithGroups(name)
-	if err != nil && !errors.Is(err, db.NoDataFoundError{}) {
-		// Unexpected error
-		return nil, err
-	}
 	if errors.Is(err, db.NoDataFoundError{}) {
-		return nil, nil
+		return db.UserRow{}, nil, nil
+	}
+	if err != nil {
+		return db.UserRow{}, nil, err
 	}
 
-	return userInfoFromUserAndGroupRows(oldUser, oldGroups, oldLocalGroups), nil
+	return oldUser, userInfoFromUserAndGroupRows(oldUser, oldGroups, oldLocalGroups), nil
 }
 
 // diffNormalizedUserInfo normalizes newUserInfo for comparison against dbUserInfo
@@ -499,21 +611,27 @@ type SetUserIDResp struct {
 	Warnings            []string
 }
 
-// SetUserID updates the UID of the user with the given name to the specified UID.
+// SetUserID sets the UID of the user matching the Unix or provider login name.
 func (m *Manager) SetUserID(name string, uid uint32) (resp *SetUserIDResp, err error) {
-	log.Debugf(context.TODO(), "Updating UID for user %q to %d", name, uid)
 	resp = &SetUserIDResp{}
 
 	if name == "" {
 		return nil, errors.New("empty username")
 	}
 
+	m.userManagementMu.Lock()
+	defer m.userManagementMu.Unlock()
+
+	oldUser, err := m.db.UserByLoginName(strings.ToLower(name))
+	if err != nil {
+		return nil, err
+	}
+	name = oldUser.Name
+	log.Debugf(context.TODO(), "Updating UID for user %q to %d", name, uid)
+
 	if uid > math.MaxInt32 {
 		return nil, fmt.Errorf("UID %d is too large to convert to int32", uid)
 	}
-
-	m.userManagementMu.Lock()
-	defer m.userManagementMu.Unlock()
 
 	// Call lckpwdf to avoid race conditions with other processes which add UIDs
 	err = userslocking.WriteLock()
@@ -522,11 +640,6 @@ func (m *Manager) SetUserID(name string, uid uint32) (resp *SetUserIDResp, err e
 	}
 	defer func() { err = errors.Join(err, userslocking.WriteUnlock()) }()
 
-	// Check if the user exists
-	oldUser, err := m.db.UserByName(name)
-	if err != nil {
-		return nil, err
-	}
 	// Check if the user already has the given UID
 	if oldUser.UID == uid {
 		warning := fmt.Sprintf("User '%s' already has UID %d.", name, uid)
@@ -793,7 +906,7 @@ func checkHomeDirOwner(home string, uid, gid uint32) error {
 	return nil
 }
 
-// SetShell sets the shell for the given user.
+// SetShell sets the shell of the user matching the Unix or provider login name.
 func (m *Manager) SetShell(username, shell string) (warnings []string, err error) {
 	if username == "" {
 		return nil, errors.New("empty username")
@@ -802,8 +915,7 @@ func (m *Manager) SetShell(username, shell string) (warnings []string, err error
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	// Check if the user exists
-	_, err = m.db.UserByName(username)
+	userRow, err := m.db.UserByLoginName(strings.ToLower(username))
 	if err != nil {
 		return nil, err
 	}
@@ -819,7 +931,7 @@ func (m *Manager) SetShell(username, shell string) (warnings []string, err error
 		warnings = append(warnings, fmt.Sprintf("Warning: %s", err.Error()))
 	}
 
-	if err = m.db.SetShell(username, shell); err != nil {
+	if err = m.db.SetShell(userRow.Name, shell); err != nil {
 		return warnings, err
 	}
 
@@ -833,29 +945,28 @@ type SetHomeDirResp struct {
 	Warnings       []string
 }
 
-// SetHomeDir updates the home directory of the user with the given name to the
-// specified path. If the user's current home directory exists, its contents are
-// moved to the new location; the move is performed with rename(2), so the new
-// path must reside on the same filesystem as the current one.
+// SetHomeDir sets the home directory of the user matching the Unix or provider
+// login name. If the current directory exists, rename(2) moves it to the new
+// location, which must be on the same filesystem.
 func (m *Manager) SetHomeDir(name, home string) (resp *SetHomeDirResp, err error) {
-	log.Debugf(context.TODO(), "Updating home directory for user %q to %q", name, home)
 	resp = &SetHomeDirResp{}
 
 	if name == "" {
 		return nil, errors.New("empty username")
 	}
 
-	if err = checkValidPasswdPath(home); err != nil {
-		return nil, fmt.Errorf("invalid homedir: %w", err)
-	}
-
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	// Check if the user exists.
-	oldUser, err := m.db.UserByName(name)
+	oldUser, err := m.db.UserByLoginName(strings.ToLower(name))
 	if err != nil {
 		return nil, err
+	}
+	name = oldUser.Name
+	log.Debugf(context.TODO(), "Updating home directory for user %q to %q", name, home)
+
+	if err = checkValidPasswdPath(home); err != nil {
+		return nil, fmt.Errorf("invalid homedir: %w", err)
 	}
 
 	// Check if the user already has the given home directory.
@@ -919,40 +1030,16 @@ func (m *Manager) SetHomeDir(name, home string) (resp *SetHomeDirResp, err error
 	return resp, nil
 }
 
-// BrokerForUser returns the broker ID for the given user.
-func (m *Manager) BrokerForUser(username string) (string, error) {
-	u, err := m.db.UserByName(username)
-	if err != nil {
-		return "", err
-	}
-
-	return u.BrokerID, nil
-}
-
-// BrokerAndProviderIDForUser returns the broker ID and the stable provider identifier recorded
-// for the user in a single database lookup. Both values are empty if not recorded (pre-migration
-// user, v2 broker, or local user).
-func (m *Manager) BrokerAndProviderIDForUser(username string) (brokerID, providerID string, err error) {
-	u, err := m.db.UserByName(username)
-	if err != nil {
-		return "", "", err
-	}
-
-	return u.BrokerID, u.ProviderID, nil
-}
-
-// UpdateBrokerForUser updates the broker ID for the given user.
-func (m *Manager) UpdateBrokerForUser(username, brokerID string) error {
-	if err := m.db.UpdateBrokerForUser(username, brokerID); err != nil {
-		return err
-	}
-
-	return nil
-}
-
 // LockUser sets the "locked" field to true for the given user.
 func (m *Manager) LockUser(username string) error {
-	if err := m.db.UpdateLockedFieldForUser(username, true); err != nil {
+	m.userManagementMu.Lock()
+	defer m.userManagementMu.Unlock()
+
+	identity, err := m.LoginIdentityByName(username)
+	if err != nil {
+		return err
+	}
+	if err := m.db.UpdateLockedFieldForUser(identity.Name, true); err != nil {
 		return err
 	}
 
@@ -961,60 +1048,67 @@ func (m *Manager) LockUser(username string) error {
 
 // UnlockUser sets the "locked" field to false for the given user.
 func (m *Manager) UnlockUser(username string) error {
-	if err := m.db.UpdateLockedFieldForUser(username, false); err != nil {
+	m.userManagementMu.Lock()
+	defer m.userManagementMu.Unlock()
+
+	identity, err := m.LoginIdentityByName(username)
+	if err != nil {
+		return err
+	}
+	if err := m.db.UpdateLockedFieldForUser(identity.Name, false); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// DeleteUser removes the user with the given name from the database.
+// DeleteUser removes the user matching the login name and returns its identity.
 // If removeHome is true, the user's home directory is also removed.
-func (m *Manager) DeleteUser(username string, removeHome bool) (err error) {
+func (m *Manager) DeleteUser(username string, removeHome bool) (_ types.LoginIdentity, err error) {
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	userRow, err := m.db.UserByName(username)
+	userRow, err := m.db.UserByLoginName(strings.ToLower(username))
 	if err != nil {
-		return err
+		return types.LoginIdentity{}, err
 	}
 	lockedEntries, unlockEntries, err := localentries.WithUserDBLock()
 	if err != nil {
-		return err
+		return types.LoginIdentity{}, err
 	}
 	defer func() { err = errors.Join(err, unlockEntries()) }()
 
 	// Remove the user from any local groups they are a member of.
-	_, _, localGroups, err := m.db.UserWithGroups(username)
+	_, _, localGroups, err := m.db.UserWithGroups(userRow.Name)
 	if err != nil {
-		return err
+		return types.LoginIdentity{}, err
 	}
-	if err := localentries.UpdateGroups(lockedEntries, username, nil, localGroups); err != nil {
-		return err
+	if err := localentries.UpdateGroups(lockedEntries, userRow.Name, nil, localGroups); err != nil {
+		return types.LoginIdentity{}, err
 	}
 
 	if err := m.db.DeleteUser(userRow.UID); err != nil {
-		return err
+		return types.LoginIdentity{}, err
 	}
 
 	// Delete the user's primary group only if no remaining user has it as primary.
 	primaryUserNames, err := m.usersWithPrimaryGroup(userRow.GID)
 	if err != nil {
-		return fmt.Errorf("failed to check for users with primary group for user %q: %w", username, err)
+		return types.LoginIdentity{}, fmt.Errorf("failed to check for users with primary group for user %q: %w", userRow.Name, err)
 	}
 	if len(primaryUserNames) == 0 {
 		if err := m.db.DeleteGroup(userRow.GID); err != nil {
-			return fmt.Errorf("failed to delete primary group for user %q: %w", username, err)
+			return types.LoginIdentity{}, fmt.Errorf("failed to delete primary group for user %q: %w", userRow.Name, err)
 		}
 	}
 
 	if removeHome && userRow.Dir != "" {
 		if err := os.RemoveAll(userRow.Dir); err != nil {
-			return fmt.Errorf("failed to remove home directory %q for user %q: %w", userRow.Dir, username, err)
+			return types.LoginIdentity{}, fmt.Errorf("failed to remove home directory %q for user %q: %w", userRow.Dir, userRow.Name, err)
 		}
 	}
 
-	return nil
+	return loginIdentityFromUserRow(userRow), nil
 }
 
 // usersWithPrimaryGroup returns the names of users for which the given GID is
@@ -1053,28 +1147,6 @@ func (m *Manager) DeleteGroup(groupname string) error {
 	return m.db.DeleteGroup(groupRow.GID)
 }
 
-// IsUserLocked returns true if the user with the given user name is locked, false otherwise.
-func (m *Manager) IsUserLocked(username string) (bool, error) {
-	u, err := m.db.UserByName(username)
-	if err != nil {
-		return false, err
-	}
-
-	return u.Locked, nil
-}
-
-// IsUserLockedByProviderID returns true if the user identified by the given broker-scoped provider ID
-// is locked. It resolves the user by their stable identity rather than their name, so a lock set before
-// an IdP-side username change is still honored. Returns a NoDataFoundError if no user matches.
-func (m *Manager) IsUserLockedByProviderID(brokerID, providerID string) (bool, error) {
-	u, err := m.db.UserByProviderID(brokerID, providerID)
-	if err != nil {
-		return false, err
-	}
-
-	return u.Locked, nil
-}
-
 // UserByName returns the user information for the given user name.
 func (m *Manager) UserByName(username string) (types.UserEntry, error) {
 	usr, err := m.db.UserByName(username)
@@ -1082,6 +1154,167 @@ func (m *Manager) UserByName(username string) (types.UserEntry, error) {
 		return types.UserEntry{}, err
 	}
 	return userEntryFromUserRow(usr), nil
+}
+
+// UserByLoginName returns an authd user matching either their Unix name
+// or provider username. The returned entry always uses the Unix name.
+func (m *Manager) UserByLoginName(username string) (types.UserEntry, error) {
+	usr, err := m.db.UserByLoginName(strings.ToLower(username))
+	if err != nil {
+		return types.UserEntry{}, err
+	}
+	return userEntryFromUserRow(usr), nil
+}
+
+// LoginIdentityByName returns the identity for a login name, whether it is the
+// Unix name or the provider username.
+func (m *Manager) LoginIdentityByName(username string) (types.LoginIdentity, error) {
+	usr, err := m.db.UserByLoginName(strings.ToLower(username))
+	if err != nil {
+		return types.LoginIdentity{}, err
+	}
+	return loginIdentityFromUserRow(usr), nil
+}
+
+// ResolveAuthenticatedIdentity chooses the stored account that a broker has
+// authenticated. Stable provider identity takes precedence; the session
+// account and provider username support legacy users without a provider ID.
+// newUnixName is used only when no existing account matches.
+func (m *Manager) ResolveAuthenticatedIdentity(sessionUsername, brokerID, providerID, providerUsername, newUnixName string) (types.LoginIdentity, error) {
+	if providerUsername == "" {
+		return types.LoginIdentity{}, errors.New("empty provider username")
+	}
+	identity, _, err := m.resolveIdentity(sessionUsername, brokerID, providerID, providerUsername, newUnixName)
+	if err == nil && identity.Name == "" {
+		identity = types.LoginIdentity{
+			Name:             strings.ToLower(newUnixName),
+			ProviderUsername: strings.ToLower(providerUsername),
+			BrokerID:         brokerID,
+			ProviderID:       providerID,
+		}
+	}
+	return identity, err
+}
+
+// resolveIdentity returns the selected stored identity, or an empty identity
+// for a new account. It also reports alias collisions that a bound session can
+// tolerate by keeping its stored provider username.
+func (m *Manager) resolveIdentity(sessionUsername, brokerID, providerID, providerUsername, newUnixName string) (types.LoginIdentity, string, error) {
+	sessionUsername = strings.ToLower(sessionUsername)
+	providerUsername = strings.ToLower(providerUsername)
+	newUnixName = strings.ToLower(newUnixName)
+
+	var byProviderID, bySession, byProviderUsername, byProviderLoginName types.LoginIdentity
+	var hasProviderID, hasSession, hasProviderUsername, hasProviderLoginName bool
+
+	if brokerID != "" && providerID != "" {
+		row, err := m.db.UserByProviderID(brokerID, providerID)
+		switch {
+		case err == nil:
+			byProviderID, hasProviderID = loginIdentityFromUserRow(row), true
+		case errors.Is(err, db.NoDataFoundError{}):
+		default:
+			return types.LoginIdentity{}, "", fmt.Errorf("failed to resolve user by provider ID: %w", err)
+		}
+	}
+
+	if sessionUsername != "" {
+		row, err := m.db.UserByName(sessionUsername)
+		switch {
+		case err == nil:
+			bySession, hasSession = loginIdentityFromUserRow(row), true
+		case errors.Is(err, db.NoDataFoundError{}):
+		default:
+			return types.LoginIdentity{}, "", fmt.Errorf("failed to resolve session user: %w", err)
+		}
+	}
+
+	if providerUsername != "" {
+		// Look up by provider_username first so an exact Unix name created by an
+		// older daemon does not hide the alias owner when no provider ID is stored.
+		row, err := m.db.UserByProviderUsername(providerUsername)
+		switch {
+		case err == nil:
+			byProviderUsername, hasProviderUsername = loginIdentityFromUserRow(row), true
+		case errors.Is(err, db.NoDataFoundError{}):
+		default:
+			return types.LoginIdentity{}, "", fmt.Errorf("failed to resolve provider username: %w", err)
+		}
+
+		identity, err := m.LoginIdentityByName(providerUsername)
+		switch {
+		case err == nil:
+			byProviderLoginName, hasProviderLoginName = identity, true
+			if !hasProviderUsername {
+				byProviderUsername, hasProviderUsername = identity, true
+			}
+		case errors.Is(err, db.NoDataFoundError{}):
+		default:
+			return types.LoginIdentity{}, "", fmt.Errorf("failed to resolve provider login name: %w", err)
+		}
+	}
+
+	var selected types.LoginIdentity
+	hasSelected := false
+	providerIDMatchesSession := hasProviderID && hasSession && byProviderID.UID == bySession.UID
+	for _, candidate := range []struct {
+		identity types.LoginIdentity
+		found    bool
+	}{
+		{byProviderID, hasProviderID},
+		{bySession, hasSession},
+		// A stable provider ID and matching session account identify the user
+		// even if the new provider username now belongs to another account.
+		{byProviderUsername, hasProviderUsername && !providerIDMatchesSession},
+	} {
+		if !candidate.found {
+			continue
+		}
+		if hasSelected && selected.UID != candidate.identity.UID {
+			return types.LoginIdentity{}, "", fmt.Errorf("authenticated provider username %q conflicts with the selected account", providerUsername)
+		}
+		if !hasSelected {
+			selected, hasSelected = candidate.identity, true
+		}
+	}
+
+	if !hasSelected {
+		_, err := m.LoginIdentityByName(newUnixName)
+		switch {
+		case err == nil:
+			return types.LoginIdentity{}, "", fmt.Errorf("unix name %q is already used by an existing account", newUnixName)
+		case errors.Is(err, db.NoDataFoundError{}):
+		default:
+			return types.LoginIdentity{}, "", fmt.Errorf("failed to check new Unix name %q: %w", newUnixName, err)
+		}
+		return types.LoginIdentity{}, "", nil
+	}
+	if selected.BrokerID != "" && brokerID != "" && selected.BrokerID != brokerID {
+		return types.LoginIdentity{}, "", fmt.Errorf("user %q is already bound to broker %q and cannot authenticate with broker %q",
+			selected.Name, selected.BrokerID, brokerID)
+	}
+	if selected.ProviderID != "" && providerID != "" && selected.ProviderID != providerID {
+		return types.LoginIdentity{}, "", fmt.Errorf("authenticated provider ID conflicts with the stored identity for user %q", selected.Name)
+	}
+	storedProviderUsername := selected.ProviderUsername
+	if storedProviderUsername == "" {
+		storedProviderUsername = selected.Name
+	}
+	if (selected.ProviderID == "" || providerID == "") && providerUsername != "" && storedProviderUsername != providerUsername {
+		return types.LoginIdentity{}, "", fmt.Errorf("authenticated provider username %q conflicts with the stored identity for user %q",
+			providerUsername, selected.Name)
+	}
+
+	conflictingOwner := ""
+	if providerIDMatchesSession {
+		if hasProviderLoginName && byProviderLoginName.UID != selected.UID {
+			conflictingOwner = byProviderLoginName.Name
+		} else if hasProviderUsername && byProviderUsername.UID != selected.UID {
+			conflictingOwner = byProviderUsername.Name
+		}
+	}
+
+	return selected, conflictingOwner, nil
 }
 
 // UserByID returns the user information for the given user ID.
@@ -1223,82 +1456,92 @@ func (m *Manager) AllShadows() ([]types.ShadowEntry, error) {
 // RegisterUserPreAuth reserves a unique UID for NSS until authentication completes.
 // Reservations survive daemon restarts until the account is saved or all owners exit.
 //
-// The temporary user record is removed when UpdateUser is called with the same username.
-func (m *Manager) RegisterUserPreAuth(name string, owners ...*proc.Process) (uid uint32, err error) {
-	defer decorate.OnError(&err, "failed to register pre-auth user %q", name)
+// The temporary user record is completed when an account is saved with a
+// matching login name, UID and primary GID.
+func (m *Manager) RegisterUserPreAuth(name string, owners ...*proc.Process) (uint32, error) {
+	entry, err := m.RegisterUserPreAuthEntry(name, types.UserEntry{Name: name}, owners...)
+	return entry.UID, err
+}
 
-	var owner *proc.Process
-	if len(owners) == 0 {
-		owner, err = proc.OpenProcess(os.Getpid())
-		if err != nil {
-			return 0, err
-		}
-		defer owner.Close()
-	} else if len(owners) == 1 {
-		owner = owners[0]
-	} else {
-		return 0, errors.New("expected one pre-auth process owner")
-	}
-	if owner == nil {
-		return 0, errors.New("missing peer pidfd")
-	}
-	alive, err := owner.Alive()
-	if err != nil {
-		return 0, err
-	}
-	if !alive {
-		return 0, errors.New("pre-auth process owner has exited")
-	}
-	// Do a first check without the lock, so that if the user is already there
-	// we don't have to go through actual locking.
-	if userRow, err := m.db.UserByName(name); err == nil {
-		log.Debugf(context.Background(), "user %q already exists on the system", name)
-		return userRow.UID, nil
+// RegisterUserPreAuthEntry returns the stored account if the requested login
+// name now exists. Otherwise it gives the broker's pre-check entry a temporary UID.
+func (m *Manager) RegisterUserPreAuthEntry(loginName string, entry types.UserEntry, owners ...*proc.Process) (_ types.UserEntry, err error) {
+	defer decorate.OnError(&err, "failed to register pre-auth user %q", loginName)
+
+	if stored, err := m.UserByLoginName(loginName); !errors.Is(err, db.NoDataFoundError{}) {
+		return stored, err
 	}
 
+	// Recheck under the lock in case the account was saved in the meantime.
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	// Repeat the check once locked, so that we are really sure that the user
-	// has not been registered meanwhile.
-	if userRow, err := m.db.UserByName(name); err == nil {
-		log.Debugf(context.Background(), "user %q already exists on the system", name)
-		return userRow.UID, nil
+	if stored, err := m.UserByLoginName(loginName); err == nil {
+		return stored, nil
+	} else if !errors.Is(err, db.NoDataFoundError{}) {
+		return types.UserEntry{}, err
 	}
 
-	uid, err = m.preAuthRecords.AddOwner(name, owner)
+	name := strings.ToLower(entry.Name)
+	if name != strings.ToLower(loginName) {
+		return types.UserEntry{}, fmt.Errorf("broker pre-check name %q does not match requested login name %q", entry.Name, loginName)
+	}
+	entry.Name = name
+
+	var owner *proc.Process
+	switch len(owners) {
+	case 0:
+		owner, err = proc.OpenProcess(os.Getpid())
+		if err != nil {
+			return types.UserEntry{}, err
+		}
+		defer owner.Close()
+	case 1:
+		owner = owners[0]
+	default:
+		return types.UserEntry{}, errors.New("expected one pre-auth process owner")
+	}
+
+	uid, err := m.preAuthRecords.AddOwner(name, owner)
 	if err == nil {
 		log.Debugf(context.Background(), "user %q already pre-authenticated", name)
-		return uid, nil
+		entry.UID, entry.GID = uid, uid
+		return entry, nil
 	}
-	if err != nil && !errors.Is(err, tempentries.NoDataFoundError{}) {
-		return 0, err
+	if !errors.Is(err, tempentries.NoDataFoundError{}) {
+		return types.UserEntry{}, err
 	}
 
 	lockedEntries, unlockEntries, err := localentries.WithUserDBLock()
 	if err != nil {
-		return 0, err
+		return types.UserEntry{}, err
 	}
 	defer func() { err = errors.Join(err, unlockEntries()) }()
 
 	unique, err := lockedEntries.IsUniqueUserName(name)
 	if err != nil {
-		return 0, err
+		return types.UserEntry{}, err
 	}
 	if !unique {
-		return 0, fmt.Errorf("another system user exists with %q name", name)
+		return types.UserEntry{}, fmt.Errorf("another system user exists with %q name", name)
 	}
 
 	uid, cleanupUID, err := m.idGenerator.GenerateUID(lockedEntries, m)
 	if err != nil {
-		return 0, err
+		return types.UserEntry{}, err
 	}
 	defer cleanupUID()
 
 	if err := m.preAuthRecords.RegisterPreAuthUser(name, uid, owner); err != nil {
-		return 0, err
+		return types.UserEntry{}, err
 	}
 
 	log.Debugf(context.Background(), "Using new UID %d for temporary user %q", uid, name)
-	return uid, nil
+	entry.UID, entry.GID = uid, uid
+	return entry, nil
+}
+
+func preAuthMatchesUser(loginName string, uid uint32, user db.UserRow) bool {
+	// Reservations use the same ID for the user and their primary group.
+	return uid == user.UID && uid == user.GID && (loginName == user.Name || loginName == user.ProviderUsername)
 }

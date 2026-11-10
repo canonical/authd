@@ -258,7 +258,7 @@ func TestIsAuthenticated(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				access, gotData, err := b.IsAuthenticated(ctx, sessionID, "password")
+				access, gotData, _, err := b.IsAuthenticated(ctx, sessionID, "password")
 				firstCallReturn = fmt.Sprintf("FIRST CALL:\n\taccess: %s\n\tdata: %s\n\terr: %v\n", access, gotData, err)
 			}()
 
@@ -270,7 +270,7 @@ func TestIsAuthenticated(t *testing.T) {
 					cancel()
 					<-done
 				}
-				access, gotData, err := b.IsAuthenticated(context.Background(), sessionID, "password")
+				access, gotData, _, err := b.IsAuthenticated(context.Background(), sessionID, "password")
 				secondCallReturn = fmt.Sprintf("SECOND CALL:\n\taccess: %s\n\tdata: %s\n\terr: %v\n", access, gotData, err)
 			}
 
@@ -302,7 +302,7 @@ func TestCancelIsAuthenticated(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
 			go func() {
-				access, _, _ = b.IsAuthenticated(ctx, prefixID(t, tc.sessionID), "password")
+				access, _, _, _ = b.IsAuthenticated(ctx, prefixID(t, tc.sessionID), "password")
 				close(done)
 			}()
 			defer cancel()

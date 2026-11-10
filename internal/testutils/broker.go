@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	latestAPIVersion = 3
+	latestAPIVersion = 4
 
 	dbusInterface = "com.ubuntu.authd.Broker"
 	objectPathFmt = "/com/ubuntu/authd/%s"
@@ -200,10 +200,16 @@ func writeConfig(cfgDir, name string) (string, error) {
 }
 
 // NewSession returns default values to be used in tests or an error if requested.
-func (b *BrokerBusMock) NewSession(username, lang, mode, providerID string) (sessionID, encryptionKey string, dbusErr *dbus.Error) {
+func (b *BrokerBusMock) NewSession(username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, dbusErr *dbus.Error) {
 	waitForBrokerMockCall(username)
 
 	parsedUsername := parseSessionID(username)
+	if parsedUsername == "ns_check_unix_name" && unixUsername != "unix-"+username {
+		return "", "", dbus.MakeFailedError(errors.New("wrong canonical Unix name"))
+	}
+	if parsedUsername == "ns_check_new_user" && unixUsername != "" {
+		return "", "", dbus.MakeFailedError(errors.New("new user must not have a canonical Unix name"))
+	}
 	if parsedUsername == "ns_error" {
 		return "", "", dbus.MakeFailedError(fmt.Errorf("broker %q: NewSession errored out", b.name))
 	}
@@ -493,12 +499,18 @@ func userInfoFromName(sessionID string, extraGroups []groupJSONInfo) string {
 	shell := "/bin/sh/" + name
 	gecos := "gecos for " + name
 	ugid := "ugid-" + name
+	providerIDMissing := false
+	providerUsername := ""
 
 	switch parsedID {
 	case "ia_info_empty_user_name":
 		name = ""
+	case "ia_info_no_provider_id":
+		providerIDMissing = true
 	case "ia_info_mismatching_user_name":
 		name = "different_username@example.com"
+	case "ia_info_distinct_provider_username":
+		providerUsername = "provider-" + name
 	case "ia_info_empty_group_name":
 		group = ""
 	case "ia_info_empty_ugid":
@@ -516,6 +528,11 @@ func userInfoFromName(sessionID string, extraGroups []groupJSONInfo) string {
 		home = "/root"
 	}
 
+	providerID := "providerid-" + name
+	if providerIDMissing {
+		providerID = ""
+	}
+
 	groups := []groupJSONInfo{{Name: group, UGID: ugid}}
 	for _, g := range extraGroups {
 		var ugid string
@@ -530,20 +547,22 @@ func userInfoFromName(sessionID string, extraGroups []groupJSONInfo) string {
 	}
 
 	user := struct {
-		Name       string
-		ProviderID string
-		Dir        string
-		Shell      string
-		Groups     []groupJSONInfo
-		Gecos      string
-	}{Name: name, ProviderID: "providerid-" + name, Dir: home, Shell: shell, Groups: groups, Gecos: gecos}
+		Name             string
+		ProviderID       string
+		ProviderUsername string
+		Dir              string
+		Shell            string
+		Groups           []groupJSONInfo
+		Gecos            string
+	}{Name: name, ProviderID: providerID, ProviderUsername: providerUsername, Dir: home, Shell: shell, Groups: groups, Gecos: gecos}
 
 	// only used for tests, we can ignore the template execution error as the returned data will be failing.
 	var buf bytes.Buffer
 	_ = template.Must(template.New("").Parse(`{
 		"name": "{{.Name}}",
 		"provider_id": "{{.ProviderID}}",
-		"gecos": "{{.Gecos}}",
+		{{if .ProviderUsername}}"provider_username": "{{.ProviderUsername}}",
+		{{end}}"gecos": "{{.Gecos}}",
 		"dir": "{{.Dir}}",
 		"shell": "{{.Shell}}",
 		"avatar": "avatar for {{.Name}}",

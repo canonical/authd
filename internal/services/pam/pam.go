@@ -23,6 +23,7 @@ import (
 	"github.com/canonical/authd/internal/proto/authd"
 	"github.com/canonical/authd/internal/services/permissions"
 	"github.com/canonical/authd/internal/users"
+	"github.com/canonical/authd/internal/users/tempentries"
 	"github.com/canonical/authd/internal/users/types"
 	"github.com/canonical/authd/log"
 	"google.golang.org/grpc/codes"
@@ -47,6 +48,10 @@ func ConfigDirs() []string {
 // authFailMaxTracked is the maximum number of distinct (service, username) pairs tracked
 // simultaneously to bound memory usage.
 var authFailMaxTracked = 10000
+
+// lookupUserByName resolves a name through all NSS sources. It is a variable
+// so that tests can simulate other NSS sources.
+var lookupUserByName = user.Lookup
 
 // BruteForceMitigationConfig holds brute-force mitigation parameters for one PAM service context.
 type BruteForceMitigationConfig struct {
@@ -229,24 +234,29 @@ func (s Service) AvailableBrokers(ctx context.Context, _ *authd.Empty) (*authd.A
 }
 
 // GetBroker returns the previous broker set for a given user, if any.
-// If the user is not in our cache/database, it will try to check if it’s on the system, and return then "local".
+// If the user is not in our database, it checks whether the user exists on the system and returns "local".
 func (s Service) GetBroker(ctx context.Context, req *authd.GBRequest) (*authd.GBResponse, error) {
-	// authd usernames are lowercase
-	username := strings.ToLower(req.GetUsername())
+	loginName := req.GetUsername()
+	username := strings.ToLower(loginName)
 
-	if err := s.checkUserAccess(ctx, username); err != nil {
+	identity, err := s.loginIdentityForRequest(ctx, loginName, username)
+	if status.Code(err) == codes.PermissionDenied {
 		return nil, err
 	}
-
-	// Use in memory cache first
-	if b := s.brokerManager.BrokerForUser(username); b != nil {
-		return &authd.GBResponse{Broker: b.ID}, nil
+	if err != nil && !errors.Is(err, users.NoDataFoundError{}) {
+		log.Infof(ctx, "GetBroker: Could not resolve user %q: %v", username, err)
+		return &authd.GBResponse{}, nil
 	}
 
-	// Load from database.
-	brokerID, err := s.userManager.BrokerForUser(username)
-	// User is not in our database.
-	if err != nil && errors.Is(err, users.NoDataFoundError{}) {
+	brokerID := ""
+	if err == nil {
+		if rejectForeignNSSAccount(loginName, identity.Name, identity.UID) != nil ||
+			(username != loginName && rejectForeignNSSAccount(username, identity.Name, identity.UID) != nil) {
+			return &authd.GBResponse{Broker: brokers.LocalBrokerName}, nil
+		}
+		username = identity.Name
+		brokerID = identity.BrokerID
+	} else {
 		// FIXME: this part will not be here in the v2 API version, as we won’t have GetBroker and handle
 		// autoselection silently in authd.
 		// User not in database, if there is only the local broker available, return this one without saving it.
@@ -256,17 +266,20 @@ func (s Service) GetBroker(ctx context.Context, req *authd.GBRequest) (*authd.GB
 		}
 
 		// User not accessible through NSS, first time login or no valid user. Anyway, no broker selected.
-		if _, err := user.Lookup(username); err != nil {
+		// NSS sources may be case-sensitive. Try the requested name, then the
+		// lowercase form authd uses.
+		_, lookupErr := lookupUserByName(loginName)
+		if lookupErr != nil && username != loginName {
+			_, lookupErr = lookupUserByName(username)
+		}
+		if lookupErr != nil {
 			log.Debugf(ctx, "GetBroker: User %q not found", username)
 			return &authd.GBResponse{}, nil
 		}
 
 		// We could resolve the user through NSS, which means then that another non authd service
-		// service (passwd, winbind, sss…) is handling that user.
+		// (passwd, winbind, sss…) is handling that user.
 		brokerID = brokers.LocalBrokerName
-	} else if err != nil {
-		log.Infof(ctx, "GetBroker: Could not get broker for user %q from database: %v", username, err)
-		return &authd.GBResponse{}, nil
 	}
 
 	// No error but the brokerID is empty (broker in database but default broker not stored yet due no successful login)
@@ -282,17 +295,6 @@ func (s Service) GetBroker(ctx context.Context, req *authd.GBRequest) (*authd.GB
 		return &authd.GBResponse{}, nil
 	}
 
-	// Cache the broker which should be used for the user, so that we don't have to query the database again next time -
-	// except if the broker is the local broker, because then the decision to use the local broker should be made each
-	// time the user tries to log in, based on whether the user is provided by any other NSS service.
-	if brokerID == brokers.LocalBrokerName {
-		return &authd.GBResponse{Broker: brokerID}, nil
-	}
-	if err = s.brokerManager.SetBroker(brokerID, username); err != nil {
-		log.Warningf(ctx, "GetBroker: Could not cache broker %q for user %q: %v", brokerID, username, err)
-		return &authd.GBResponse{}, nil
-	}
-
 	return &authd.GBResponse{
 		Broker: brokerID,
 	}, nil
@@ -300,8 +302,9 @@ func (s Service) GetBroker(ctx context.Context, req *authd.GBRequest) (*authd.GB
 
 // SelectBroker starts a new session and selects the requested broker for the user.
 func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *authd.SBResponse, err error) {
-	// authd usernames are lowercase
-	username := strings.ToLower(req.GetUsername())
+	loginName := req.GetUsername()
+	username := strings.ToLower(loginName)
+	providerUsername := username
 	brokerID := req.GetBrokerId()
 	lang := req.GetLang()
 
@@ -309,8 +312,9 @@ func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *
 		log.Errorf(ctx, "SelectBroker: No user name provided")
 		return nil, status.Error(codes.InvalidArgument, "no user name provided")
 	}
-	if err := s.checkUserAccess(ctx, username); err != nil {
-		return nil, err
+	identity, identityErr := s.loginIdentityForRequest(ctx, loginName, username)
+	if status.Code(identityErr) == codes.PermissionDenied {
+		return nil, identityErr
 	}
 	if brokerID == "" {
 		log.Errorf(ctx, "SelectBroker: No broker selected")
@@ -334,10 +338,25 @@ func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *
 	// Look up the user's stored broker and stable provider identifier. If the
 	// user is already bound to a different broker, reject early before opening
 	// a session that would inevitably fail after authentication completes.
-	storedBrokerID, userProviderID, err := s.userManager.BrokerAndProviderIDForUser(username)
-	if err != nil && !errors.Is(err, users.NoDataFoundError{}) {
-		log.Errorf(ctx, "SelectBroker: Could not look up broker and provider ID for user %q: %v", username, err)
-		return nil, fmt.Errorf("could not look up broker for user %q: %w", username, err)
+	if identityErr != nil && !errors.Is(identityErr, users.NoDataFoundError{}) {
+		log.Errorf(ctx, "SelectBroker: Could not resolve user %q: %v", username, identityErr)
+		return nil, status.Errorf(codes.FailedPrecondition, "could not resolve login name %q: %v", username, identityErr)
+	}
+	storedBrokerID, userProviderID, unixUsername := "", "", ""
+	if identityErr == nil {
+		if err := checkNSSLoginNames(loginName, identity.Name, identity.UID); err != nil {
+			log.Errorf(ctx, "SelectBroker: %v", err)
+			return nil, err
+		}
+
+		username = identity.Name
+		providerUsername = identity.ProviderUsername
+		if providerUsername == "" {
+			providerUsername = identity.Name
+		}
+		storedBrokerID = identity.BrokerID
+		userProviderID = identity.ProviderID
+		unixUsername = identity.Name
 	}
 	if storedBrokerID != "" && storedBrokerID != brokerID {
 		log.Errorf(ctx, "SelectBroker: User %q is bound to broker %q and cannot authenticate with broker %q", username, storedBrokerID, brokerID)
@@ -355,7 +374,8 @@ func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *
 		log.Errorf(ctx, "SelectBroker: Could not identify the client connection")
 		return nil, status.Error(codes.Internal, "impossible to identify the client connection")
 	}
-	sessionID, encryptionKey, err := s.brokerManager.NewSession(brokerID, username, lang, mode, userProviderID, pamServiceName(req.GetServiceName()), connectionID)
+	sessionID, encryptionKey, err := s.brokerManager.NewSession(
+		brokerID, loginName, providerUsername, unixUsername, lang, mode, userProviderID, pamServiceName(req.GetServiceName()), connectionID)
 	if err != nil {
 		log.Errorf(ctx, "SelectBroker: Could not create session for user %q with broker %q: %v", username, brokerID, err)
 		return nil, err
@@ -459,6 +479,18 @@ func (s Service) SelectAuthenticationMode(ctx context.Context, req *authd.SAMReq
 	}, nil
 }
 
+func (s Service) delayAfterFailedAuthentication(ctx context.Context, sessionID, serviceName, username string, cfg BruteForceMitigationConfig) {
+	if count := s.failedAuths.recordFailure(serviceName, username, cfg.AuthFailResetWindow); count > cfg.AuthFailDelayThreshold {
+		log.Debugf(ctx, "%s: Delaying response after %d consecutive authentication failures for %q", sessionID, count, username)
+		timer := time.NewTimer(cfg.AuthFailDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+}
+
 // IsAuthenticated returns broker answer to authentication request.
 func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (resp *authd.IAResponse, err error) {
 	sessionID := req.GetSessionId()
@@ -473,7 +505,7 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 
 	// Get the session information before authenticating, as the session may
 	// be ended while the broker checks the authentication.
-	broker, username, serviceName, err := s.brokerManager.OwnedSession(sessionID, connectionID)
+	broker, username, loginName, serviceName, err := s.brokerManager.OwnedSession(sessionID, connectionID)
 	if err != nil {
 		return nil, sessionOwnershipError(ctx, sessionID, err)
 	}
@@ -484,7 +516,7 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		return nil, err
 	}
 
-	access, data, err := broker.IsAuthenticated(ctx, sessionID, string(authenticationDataJSON))
+	access, data, requireProviderID, err := broker.IsAuthenticated(ctx, sessionID, string(authenticationDataJSON))
 	if err != nil {
 		log.Errorf(ctx, "IsAuthenticated: Could not check authentication for session %q: %v", sessionID, err)
 		return nil, err
@@ -496,15 +528,7 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 
 	if access != auth.Granted {
 		if access == auth.Denied || access == auth.DeniedMaxTries || access == auth.Retry {
-			if count := s.failedAuths.recordFailure(serviceName, username, bfCfg.AuthFailResetWindow); count > bfCfg.AuthFailDelayThreshold {
-				log.Debugf(ctx, "%s: Delaying response after %d consecutive authentication failures for %q", sessionID, count, username)
-				timer := time.NewTimer(bfCfg.AuthFailDelay)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-				}
-			}
+			s.delayAfterFailedAuthentication(ctx, sessionID, serviceName, username, bfCfg)
 		}
 		return &authd.IAResponse{
 			Access: access,
@@ -521,41 +545,59 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		return nil, fmt.Errorf("user data from broker invalid: %v", err)
 	}
 	uInfo := grantedData.UserInfo
-	// authd uses lowercase user and group names
-	uInfo.Name = strings.ToLower(uInfo.Name)
+	uInfo.RequireStableProviderIDForNewUsers = requireProviderID
+	// The broker username is authenticated provider data. Keep it separate
+	// from the stable Unix name stored for this account.
+	providerUsername := strings.ToLower(uInfo.ProviderUsername)
+	if providerUsername == "" {
+		providerUsername = strings.ToLower(uInfo.Name)
+	}
+	identity, err := s.userManager.ResolveAuthenticatedIdentity(
+		username, broker.ID, uInfo.ProviderID, providerUsername, strings.ToLower(uInfo.Name))
+	if err != nil {
+		log.Errorf(ctx, "IsAuthenticated: Could not resolve broker identity for %q: %v", providerUsername, err)
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	uInfo.Name = identity.Name
+	uInfo.ProviderUsername = providerUsername
 	uInfo.BrokerID = broker.ID
 	for i, g := range uInfo.Groups {
 		uInfo.Groups[i].Name = strings.ToLower(g.Name)
 	}
-	// Check if the user is locked. We can only do this after the broker has granted access, because we want to avoid
-	// leaking whether a user exists or not to unauthenticated users.
-	// TODO: We might want to let the broker know whether the user is locked or not, so that it can avoid storing any
-	//       updated tokens or user info on disk.
-	userIsLocked, err := s.userManager.IsUserLocked(uInfo.Name)
-	if err != nil && !errors.Is(err, users.NoDataFoundError{}) {
-		log.Errorf(ctx, "IsAuthenticated: Could not check if user %q is locked: %v", uInfo.Name, err)
-		return nil, fmt.Errorf("could not check if user %q is locked: %w", uInfo.Name, err)
-	}
-	// The username may have changed at the IdP, in which case the locked row is still stored under the
-	// previous name and the name-based lookup above misses it. Resolve the stable identity by the
-	// broker-scoped provider ID and honor its locked state too.
-	if errors.Is(err, users.NoDataFoundError{}) && uInfo.BrokerID != "" && uInfo.ProviderID != "" {
-		userIsLocked, err = s.userManager.IsUserLockedByProviderID(uInfo.BrokerID, uInfo.ProviderID)
-		if err != nil && !errors.Is(err, users.NoDataFoundError{}) {
-			log.Errorf(ctx, "IsAuthenticated: Could not check if user %q is locked: %v", uInfo.Name, err)
-			return nil, fmt.Errorf("could not check if user %q is locked: %w", uInfo.Name, err)
-		}
-	}
-	// Throw an error if the user trying to authenticate already exists in the database and is locked.
-	if userIsLocked {
+	if identity.Locked {
 		log.Noticef(ctx, "Authentication failure: user %q is locked", uInfo.Name)
 		return nil, status.Error(codes.PermissionDenied, fmt.Sprintf("user %s is locked", uInfo.Name))
 	}
+	if identity.UID == 0 {
+		if err := s.checkNewAccountNSSLoginNames(loginName, identity.Name); err != nil {
+			return nil, err
+		}
+	}
+	// A new alias may still have a temporary UID until the canonical account is saved.
+	checkedNames := identity.UID != 0 && username == identity.Name
+	if checkedNames {
+		if err := checkNSSLoginNames(loginName, identity.Name, identity.UID); err != nil {
+			return nil, err
+		}
+	}
+
 	// Update database and local groups on granted auth.
-	if err := s.userManager.UpdateUser(uInfo); err != nil {
+	updatedInfo, err := s.userManager.UpdateAuthenticatedUser(uInfo)
+	if err != nil {
+		if errors.Is(err, users.ErrUserLocked) {
+			log.Noticef(ctx, "Authentication failure: user %q is locked", uInfo.Name)
+			return nil, status.Error(codes.PermissionDenied, fmt.Sprintf("user %s is locked", uInfo.Name))
+		}
 		log.Errorf(ctx, "IsAuthenticated: Could not update user %q in database: %v", uInfo.Name, err)
 		return nil, err
 	}
+	uInfo = updatedInfo
+	if !checkedNames || identity.Name != uInfo.Name || identity.UID != uInfo.UID {
+		if err := checkNSSLoginNames(loginName, uInfo.Name, uInfo.UID); err != nil {
+			return nil, err
+		}
+	}
+
 	// IAResponse.Msg carries a JSON {"message": ...} envelope (or an empty
 	// string when there is no message), matching the format expected by the
 	// PAM client's parseAuthData parser.
@@ -569,26 +611,88 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		}
 	}
 
-	// Set the broker as the default for the user on each successful authentication,
-	// unless it's the local broker (which is selected based on NSS resolution, not stored).
-	if broker.ID != brokers.LocalBrokerName {
-		if err = s.brokerManager.SetBroker(broker.ID, uInfo.Name); err != nil {
-			log.Errorf(ctx, "IsAuthenticated: Could not set default broker %q for user %q: %v", broker.ID, uInfo.Name, err)
-			return nil, err
-		}
-		if err = s.userManager.UpdateBrokerForUser(uInfo.Name, broker.ID); err != nil {
-			// A write failure (e.g. read-only filesystem) must not prevent a
-			// successfully authenticated user from logging in.
-			log.Errorf(ctx, "IsAuthenticated: Could not update broker for user %q in database: %v", uInfo.Name, err)
-		}
+	s.failedAuths.recordSuccess(serviceName, username)
+	if uInfo.Name != "" && uInfo.Name != username {
+		s.failedAuths.recordSuccess(serviceName, uInfo.Name)
 	}
 
-	s.failedAuths.recordSuccess(serviceName, username)
-
 	return &authd.IAResponse{
-		Access: access,
-		Msg:    msg,
+		Access:  access,
+		Msg:     msg,
+		PamUser: uInfo.Name,
 	}, nil
+}
+
+// checkNewAccountNSSLoginNames rejects a new account when NSS already maps
+// one of its names to an account that is not an authd temporary pre-auth entry.
+func (s Service) checkNewAccountNSSLoginNames(loginName, unixName string) error {
+	lowerLogin := strings.ToLower(loginName)
+	seen := make([]string, 0, 3)
+	for _, name := range [...]string{loginName, lowerLogin, unixName} {
+		if slices.Contains(seen, name) {
+			continue
+		}
+		seen = append(seen, name)
+		usr, err := lookupUserByName(name)
+		if err != nil {
+			var unknown user.UnknownUserError
+			if errors.As(err, &unknown) {
+				continue
+			}
+			return status.Errorf(codes.PermissionDenied, "could not check name %q in NSS: %v", name, err)
+		}
+		uid, err := strconv.ParseUint(usr.Uid, 10, 32)
+		if err != nil {
+			return status.Errorf(codes.PermissionDenied, "name %q resolves to an invalid NSS UID %q", name, usr.Uid)
+		}
+		entry, err := s.userManager.UserByID(uint32(uid))
+		// Pre-auth entries use a random name and store the login name in GECOS.
+		isPreAuth := err == nil &&
+			strings.HasPrefix(entry.Name, tempentries.UserPrefix+"-") &&
+			strings.EqualFold(entry.Gecos, name)
+		if err != nil || (!strings.EqualFold(entry.Name, name) && !isPreAuth) {
+			if name == unixName {
+				return status.Errorf(codes.PermissionDenied, "the Unix username %q resolves to another account (UID %s) in NSS", name, usr.Uid)
+			}
+			return status.Errorf(codes.PermissionDenied, "name %q resolves to another account (UID %s) in NSS; log in with the Unix username %q", name, usr.Uid, unixName)
+		}
+	}
+	return nil
+}
+
+func checkNSSLoginNames(loginName, unixName string, uid uint32) error {
+	lowerLogin := strings.ToLower(loginName)
+	seen := make([]string, 0, 3)
+	for _, name := range [...]string{loginName, lowerLogin, unixName} {
+		if slices.Contains(seen, name) {
+			continue
+		}
+		seen = append(seen, name)
+		if err := rejectForeignNSSAccount(name, unixName, uid); err != nil {
+			return status.Error(codes.PermissionDenied, err.Error())
+		}
+	}
+	return nil
+}
+
+// rejectForeignNSSAccount refuses a name that NSS resolves to another UID.
+func rejectForeignNSSAccount(name, unixName string, uid uint32) error {
+	usr, err := lookupUserByName(name)
+	if err != nil {
+		var unknown user.UnknownUserError
+		if errors.As(err, &unknown) {
+			return nil
+		}
+		return fmt.Errorf("could not check name %q in NSS: %w", name, err)
+	}
+	if usr.Uid != strconv.FormatUint(uint64(uid), 10) {
+		if name == unixName {
+			return fmt.Errorf("the Unix username %q resolves to another account (UID %s) in NSS", name, usr.Uid)
+		}
+		return fmt.Errorf("name %q resolves to another account (UID %s) in NSS; log in with the Unix username %q",
+			name, usr.Uid, unixName)
+	}
+	return nil
 }
 
 // EndSession asks the broker associated with the sessionID to end the session.
@@ -607,36 +711,40 @@ func (s Service) EndSession(ctx context.Context, req *authd.ESRequest) (empty *a
 	return &authd.Empty{}, s.brokerManager.EndSession(sessionID)
 }
 
-// checkUserAccess ensures that the request comes from root or from the user it is about.
-// The reply is the same whether or not the user exists.
-func (s Service) checkUserAccess(ctx context.Context, username string) error {
+// loginIdentityForRequest resolves and authorizes the same identity, so a
+// provider alias cannot change accounts between the permission check and use.
+func (s Service) loginIdentityForRequest(ctx context.Context, loginName, username string) (types.LoginIdentity, error) {
+	var identity types.LoginIdentity
+	var lookupErr error
+	var checkedUID bool
 	if err := s.permissionManager.CheckRequestIsFromRootOrUser(ctx, func() (uint32, error) {
-		return s.userUID(username)
+		checkedUID = true
+		if username == "" {
+			return 0, errors.New("no user name provided")
+		}
+		identity, lookupErr = s.userManager.LoginIdentityByName(username)
+		if lookupErr == nil {
+			return checkUserUID(identity.UID)
+		}
+		if !errors.Is(lookupErr, users.NoDataFoundError{}) {
+			return 0, lookupErr
+		}
+		return systemUserUID(loginName, username)
 	}); err != nil {
 		log.Warningf(ctx, "Refusing request about user %q: %v", username, err)
-		return status.Error(codes.PermissionDenied, err.Error())
+		return types.LoginIdentity{}, status.Error(codes.PermissionDenied, err.Error())
 	}
-
-	return nil
+	if !checkedUID {
+		return s.userManager.LoginIdentityByName(username)
+	}
+	return identity, lookupErr
 }
 
-// userUID returns the UID of the user that a request about username acts on.
-// This is the one of the authd user, as its record provides the broker of the
-// user, or the one of the user that NSS provides if authd does not manage it.
-func (s Service) userUID(username string) (uint32, error) {
-	if username == "" {
-		return 0, errors.New("no user name provided")
+func systemUserUID(loginName, username string) (uint32, error) {
+	nssUser, err := lookupUserByName(loginName)
+	if err != nil && loginName != username {
+		nssUser, err = lookupUserByName(username)
 	}
-
-	u, err := s.userManager.UserByName(username)
-	if err == nil {
-		return checkUserUID(u.UID)
-	}
-	if !errors.Is(err, users.NoDataFoundError{}) {
-		return 0, err
-	}
-
-	nssUser, err := user.Lookup(username)
 	if err != nil {
 		return 0, err
 	}

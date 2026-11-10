@@ -10,7 +10,7 @@ type localBroker struct {
 }
 
 //nolint:unused // We still need localBroker to implement the brokerer interface, even though this method should never be called on it.
-func (b localBroker) NewSession(ctx context.Context, username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
+func (b localBroker) NewSession(ctx context.Context, username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
 	return "", "", errors.New("NewSession should never be called on local broker")
 }
 
@@ -25,8 +25,8 @@ func (b localBroker) SelectAuthenticationMode(ctx context.Context, sessionID, au
 }
 
 //nolint:unused // We still need localBroker to implement the brokerer interface, even though this method should never be called on it.
-func (b localBroker) IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access, data string, err error) {
-	return "", "", errors.New("IsAuthenticated should never be called on local broker")
+func (b localBroker) IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access, data string, requireProviderID bool, err error) {
+	return "", "", false, errors.New("IsAuthenticated should never be called on local broker")
 }
 
 //nolint:unused // We still need localBroker to implement the brokerer interface, even though this method should never be called on it.

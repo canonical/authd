@@ -1189,20 +1189,6 @@ func TestAllGroupsWithMembers(t *testing.T) {
 	}
 }
 
-func TestUpdateBrokerForUser(t *testing.T) {
-	t.Parallel()
-
-	c := initDB(t, "one_user_and_group")
-
-	// Update broker for existent user
-	err := c.UpdateBrokerForUser("user1", "ExampleBrokerID")
-	require.NoError(t, err, "UpdateBrokerForUser for an existent user should not return an error")
-
-	// Error when updating broker for nonexistent user
-	err = c.UpdateBrokerForUser("nonexistent", "ExampleBrokerID")
-	require.Error(t, err, "UpdateBrokerForUser for a nonexistent user should return an error")
-}
-
 func TestUpdateLockedFieldForUser(t *testing.T) {
 	t.Parallel()
 
