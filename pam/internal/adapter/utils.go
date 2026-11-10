@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/canonical/authd/internal/proto/authd"
+	"github.com/canonical/authd/internal/sshservice"
 	"github.com/canonical/authd/log"
 	"github.com/canonical/authd/pam/internal/proto"
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,9 +21,6 @@ import (
 )
 
 var (
-	isSSHSessionValue bool
-	isSSHSessionOnce  sync.Once
-
 	isTerminalTTYValue bool
 	isTerminalTTYOnce  sync.Once
 )
@@ -53,29 +51,10 @@ func TeaHeadlessOptions() ([]tea.ProgramOption, error) {
 	}, nil
 }
 
-func isSSHSessionFunc(mTx pam.ModuleTransaction) bool {
+// IsSSHSession reports whether sshd started this PAM transaction.
+func IsSSHSession(mTx pam.ModuleTransaction) bool {
 	service, _ := mTx.GetItem(pam.Service)
-	if service == "sshd" {
-		return true
-	}
-
-	envs, err := mTx.GetEnvList()
-	if err != nil {
-		return false
-	}
-	if _, ok := envs["SSH_CONNECTION"]; ok {
-		return true
-	}
-	if _, ok := envs["SSH_AUTH_INFO_0"]; ok {
-		return true
-	}
-	return false
-}
-
-// isSSHSession checks if the module transaction is currently handling a SSH session.
-func isSSHSession(mTx pam.ModuleTransaction) bool {
-	isSSHSessionOnce.Do(func() { isSSHSessionValue = isSSHSessionFunc(mTx) })
-	return isSSHSessionValue
+	return sshservice.IsSSH(service)
 }
 
 // GetPamIO returns the input and output files to use to interact with the

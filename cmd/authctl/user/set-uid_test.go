@@ -19,11 +19,7 @@ func TestSetUIDCommand(t *testing.T) {
 	// which makes userslocking.WriteLock() return an error immediately when the lock
 	// is already held - unlike the normal behavior which tries to acquire the lock
 	// for 15 seconds before returning an error.
-	daemonSocket := testutils.StartAuthd(t, daemonPath,
-		testutils.WithGroupFile(filepath.Join("testdata", "empty.group")),
-		testutils.WithPreviousDBState("one_user_and_group"),
-		testutils.WithCurrentUserAsRoot,
-	)
+	daemonSocket := startAuthdWithUserHome(t, filepath.Join(t.TempDir(), "user1"))
 
 	authctlEnv := []string{
 		"AUTHD_SOCKET=" + daemonSocket,
@@ -37,7 +33,11 @@ func TestSetUIDCommand(t *testing.T) {
 		expectedExitCode int
 	}{
 		"Set_user_uid_success": {
-			args:             []string{"set-uid", "user1@example.com", "123456"},
+			args:             []string{"set-uid", "user1", "123456"},
+			expectedExitCode: 0,
+		},
+		"Set_user_uid_via_provider_username": {
+			args:             []string{"set-uid", "user1@example.com", "123457"},
 			expectedExitCode: 0,
 		},
 
@@ -46,23 +46,23 @@ func TestSetUIDCommand(t *testing.T) {
 			expectedExitCode: int(codes.NotFound),
 		},
 		"Error_when_uid_is_invalid": {
-			args:             []string{"set-uid", "user1@example.com", "invaliduid"},
+			args:             []string{"set-uid", "user1", "invaliduid"},
 			expectedExitCode: 1,
 		},
 		"Error_when_uid_is_too_large": {
-			args:             []string{"set-uid", "user1@example.com", strconv.Itoa(math.MaxInt32 + 1)},
+			args:             []string{"set-uid", "user1", strconv.Itoa(math.MaxInt32 + 1)},
 			expectedExitCode: int(codes.Unknown),
 		},
 		"Error_when_uid_is_already_taken": {
-			args:             []string{"set-uid", "user1@example.com", "0"},
+			args:             []string{"set-uid", "user1", "0"},
 			expectedExitCode: int(codes.Unknown),
 		},
 		"Error_when_uid_is_negative": {
-			args:             []string{"set-uid", "user1@example.com", "--", "-1000"},
+			args:             []string{"set-uid", "user1", "--", "-1000"},
 			expectedExitCode: 1,
 		},
 		"Error_when_authd_is_unavailable": {
-			args:             []string{"set-uid", "user1@example.com", "123456"},
+			args:             []string{"set-uid", "user1", "123456"},
 			authdUnavailable: true,
 			expectedExitCode: int(codes.Unavailable),
 		},

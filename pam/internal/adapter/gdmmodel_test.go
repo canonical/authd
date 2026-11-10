@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -217,7 +216,7 @@ func TestGdmModel(t *testing.T) {
 				},
 				gdmTestWaitForStage{stage: proto.Stage_challenge},
 			},
-			wantUsername:       "gdm-selected-user-and-broker",
+			wantUsername:       "GDM-SELECTED-USER-AND-BROKER",
 			wantSelectedBroker: firstBrokerInfo.Id,
 			wantGdmRequests: []gdm.RequestType{
 				gdm.RequestType_uiLayoutCapabilities,
@@ -345,6 +344,7 @@ func TestGdmModel(t *testing.T) {
 				userSelected{"GDM@PAM-CASE-INDEPENDENT-PRESET-USER"},
 				userSelected{"gdm@pam-case-independent-preset-user"},
 			},
+			wantUsername:       "GDM@PAM-CASE-INDEPENDENT-PRESET-USER",
 			wantSelectedBroker: firstBrokerInfo.Id,
 			wantGdmRequests: []gdm.RequestType{
 				gdm.RequestType_uiLayoutCapabilities,
@@ -2840,8 +2840,7 @@ func TestGdmModel(t *testing.T) {
 
 			username, err := appState.pamMTx.GetItem(pam.User)
 			require.NoError(t, err, "Failed to get the PAM user name")
-			// authd uses lowercase usernames
-			require.Equal(t, strings.ToLower(tc.wantUsername), username,
+			require.Equal(t, tc.wantUsername, username,
 				"User name does not match")
 
 			gdm_test.RequireEqualData(t, tc.wantGdmAuthRes, gdmHandler.authEvents)

@@ -85,6 +85,7 @@ func RunningInLXD() bool {
 
 // RunTestInLXD re-runs the current test inside an LXD container with the
 // specified Ubuntu version if the host version doesn't match.
+// Optional NAME=value entries override the child test's environment.
 //
 // The caller MUST return immediately when this function returns true:
 //
@@ -97,16 +98,33 @@ func RunningInLXD() bool {
 //   - If host Ubuntu version matches: returns false (caller proceeds normally)
 //   - If TESTS_UPDATE_GOLDEN or AUTHD_TESTS_USE_LXD is set: runs test in LXD, returns true
 //   - Otherwise: skips the test, returns true
-func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
+func RunTestInLXD(t *testing.T, ubuntuVersion string, testEnv ...string) bool {
+	t.Helper()
+	return runTestInLXD(t, ubuntuVersion, false, testEnv...)
+}
+
+// RunTestInLXDOnly is like RunTestInLXD, but it never runs the test on the
+// host, even if the host version matches, and runs it as root in the container.
+// Use it for tests that change system state, such as adding local accounts.
+func RunTestInLXDOnly(t *testing.T, ubuntuVersion string, testEnv ...string) bool {
+	t.Helper()
+	return runTestInLXD(t, ubuntuVersion, true, testEnv...)
+}
+
+func runTestInLXD(t *testing.T, ubuntuVersion string, always bool, testEnv ...string) bool {
 	t.Helper()
 
-	// Already inside an LXD container — run the test normally.
+	// Already inside an LXD container — run the test normally unless root is required.
 	if RunningInLXD() {
+		if always && os.Geteuid() != 0 {
+			t.Skip("Skipping: requires root inside LXD")
+			return true
+		}
 		return false
 	}
 
 	// Host version matches — run the test normally.
-	if getHostUbuntuVersion(t) == ubuntuVersion {
+	if !always && getHostUbuntuVersion(t) == ubuntuVersion {
 		return false
 	}
 
@@ -123,10 +141,25 @@ func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
 	cwd, err := os.Getwd()
 	require.NoError(t, err, "Setup: could not get working directory")
 
+	home := "/home/ubuntu"
+	if always {
+		// Runs as root: keep root-owned caches out of /home/ubuntu.
+		home = "/root"
+	}
 	env := []string{
 		lxdTestEnvVar + "=1",
 		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin",
-		"HOME=/home/ubuntu",
+		"HOME=" + home,
+		// Root does not own the bind-mounted tree, so Git may reject VCS queries.
+		"GOFLAGS=-buildvcs=false",
+	}
+	if always {
+		env = append(env,
+			"GOCACHE=/root/.cache/go-build",
+			"GOPATH=/root/go",
+			// Keep root-owned Rust artifacts out of /home/ubuntu.
+			"TEST_RUST_TARGET=/root/.cache/authd-test/rust-build-artifacts",
+		)
 	}
 	if golden.UpdateEnabled() {
 		env = append(env, golden.UpdateGoldenFilesEnv+"=1")
@@ -152,8 +185,12 @@ func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
 	goTestArgs = append(goTestArgs, ".")
 
 	ubuntuID := fmt.Sprintf("%d", LXDUbuntuUserID)
+	if always {
+		ubuntuID = "0"
+	}
 	args := []string{"exec", containerName, "--cwd", cwd, "--user", ubuntuID, "--group", ubuntuID, "--", "env"}
 	args = append(args, env...)
+	args = append(args, testEnv...)
 	args = append(args, goTestArgs...)
 
 	// #nosec:G204 - we control the command arguments in tests

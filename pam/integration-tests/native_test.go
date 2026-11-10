@@ -485,22 +485,6 @@ func TestNativeAuthenticate(t *testing.T) {
 			test:         nativeSimpleAuth,
 			expectedUser: testUserNameFull(t, examplebroker.UserIntegrationPreCheckPrefix, "ssh-service-native"),
 		},
-		"Authenticate_user_on_ssh_service_with_custom_name_and_connection_env": {
-			clientOptions: clientOptions{
-				PamUser: testUserNameFull(t, examplebroker.UserIntegrationPreCheckPrefix, "ssh-connection-native"),
-				PamEnv:  []string{"SSH_CONNECTION=foo-connection"},
-			},
-			test:         nativeSimpleAuth,
-			expectedUser: testUserNameFull(t, examplebroker.UserIntegrationPreCheckPrefix, "ssh-connection-native"),
-		},
-		"Authenticate_user_on_ssh_service_with_custom_name_and_auth_info_env": {
-			clientOptions: clientOptions{
-				PamUser: testUserNameFull(t, examplebroker.UserIntegrationPreCheckPrefix, "ssh-auth-info-native"),
-				PamEnv:  []string{"SSH_AUTH_INFO_0=foo-authinfo"},
-			},
-			test:         nativeSimpleAuth,
-			expectedUser: testUserNameFull(t, examplebroker.UserIntegrationPreCheckPrefix, "ssh-auth-info-native"),
-		},
 		"Authenticate_with_warnings_on_unsupported_arguments": {
 			extraArgs:    []string{"invalid_flag=foo", "bar"},
 			test:         nativeSimpleAuth,
@@ -642,16 +626,6 @@ func TestNativeAuthenticate(t *testing.T) {
 		},
 		"Exit_if_user_is_not_pre-checked_on_ssh_service": {
 			clientOptions: clientOptions{PamServiceName: "sshd"},
-			test:          func(t *testing.T, c *ptytest.Console) { t.Helper(); nativeWaitForResult(t, c) },
-			expectedUser:  testUserName(t, "native"),
-		},
-		"Exit_if_user_is_not_pre-checked_on_custom_ssh_service_with_connection_env": {
-			clientOptions: clientOptions{PamEnv: []string{"SSH_CONNECTION=foo-connection"}},
-			test:          func(t *testing.T, c *ptytest.Console) { t.Helper(); nativeWaitForResult(t, c) },
-			expectedUser:  testUserName(t, "native"),
-		},
-		"Exit_if_user_is_not_pre-checked_on_custom_ssh_service_with_auth_info_env": {
-			clientOptions: clientOptions{PamEnv: []string{"SSH_AUTH_INFO_0=foo-authinfo"}},
 			test:          func(t *testing.T, c *ptytest.Console) { t.Helper(); nativeWaitForResult(t, c) },
 			expectedUser:  testUserName(t, "native"),
 		},
