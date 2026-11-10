@@ -6,9 +6,87 @@ import (
 	"github.com/canonical/authd/internal/brokers/layouts"
 	"github.com/canonical/authd/internal/brokers/layouts/entries"
 	"github.com/canonical/authd/internal/proto/authd"
+	"github.com/canonical/authd/internal/sshservice"
+	"github.com/canonical/authd/pam/internal/pam_test"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/msteinert/pam/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBrokerSessionUsesSuppliedUsername(t *testing.T) {
+	t.Parallel()
+
+	const username = "ProviderAlias@example.com"
+	client := pam_test.NewDummyClient(gdmTestPrivateKey,
+		pam_test.WithSelectBrokerReturn(&authd.SBResponse{SessionId: "session", EncryptionKey: "key"}, nil))
+	tx := pam_test.NewModuleTransactionDummy(nil)
+	userSelection, _ := newUserSelectionModel(tx, Gdm).Update(userSelected{username: username})
+	model := uiModel{client: client, userSelectionModel: userSelection}
+
+	_, start := model.Update(BrokerSelected{BrokerID: "broker"})
+	require.IsType(t, SessionStarted{}, start())
+	require.Equal(t, username, client.SelectedUsername())
+	pamUser, err := tx.GetItem(pam.User)
+	require.NoError(t, err)
+	require.Equal(t, username, pamUser, "user selection must preserve typed casing in PAM_USER before authd grants login")
+}
+
+func TestUserSelectionPreservesPresetCasingWhenDisabled(t *testing.T) {
+	t.Parallel()
+
+	tx := pam_test.NewModuleTransactionDummy(nil)
+	require.NoError(t, tx.SetItem(pam.User, "alice"))
+
+	model, _ := newUserSelectionModel(tx, Gdm).Update(userSelected{username: "Alice"})
+	require.Equal(t, "alice", model.Username())
+	pamUser, err := tx.GetItem(pam.User)
+	require.NoError(t, err)
+	require.Equal(t, "alice", pamUser, "a case-only event must not overwrite a preset PAM_USER when selection is disabled")
+}
+
+func TestIsSSHSession(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		service string
+		env     string
+		want    bool
+	}{
+		{name: "sshd", service: "sshd", want: true},
+		{name: "sshd_with_path", service: "/usr/sbin/sshd", want: true},
+		{name: "sshd_with_uppercase", service: "SSHD", want: true},
+		{name: "custom_ssh_with_connection_env", service: "custom-ssh", env: "SSH_CONNECTION=1 2 3 4", want: false},
+		{name: "custom_ssh_with_auth_info_env", service: "custom-ssh", env: "SSH_AUTH_INFO_0=info", want: false},
+		{name: "login_without_SSH", service: "login", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tx := pam_test.NewModuleTransactionDummy(nil)
+			require.NoError(t, tx.SetItem(pam.Service, tc.service))
+			if tc.env != "" {
+				require.NoError(t, tx.PutEnv(tc.env))
+			}
+
+			require.Equal(t, tc.want, IsSSHSession(tx))
+		})
+	}
+}
+
+func TestIsSSHSessionUsesConfiguredServiceName(t *testing.T) {
+	previous := sshservice.ServiceName
+	sshservice.ServiceName = "remote-login"
+	t.Cleanup(func() { sshservice.ServiceName = previous })
+
+	tx := pam_test.NewModuleTransactionDummy(nil)
+	require.NoError(t, tx.SetItem(pam.Service, "remote-login"))
+	require.True(t, IsSSHSession(tx))
+
+	otherTx := pam_test.NewModuleTransactionDummy(nil)
+	require.NoError(t, otherTx.SetItem(pam.Service, "sshd"))
+	require.False(t, IsSSHSession(otherTx))
+}
 
 func TestAuthenticationModelLocksTerminalInputWhileAuthenticating(t *testing.T) {
 	t.Parallel()

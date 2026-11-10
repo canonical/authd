@@ -122,7 +122,22 @@ Match User *@example.com
 ```
 
 ```{note}
-Replace `@example.com` with the domain of your identity provider.
+Replace `@example.com` with the domain of your identity provider. `sshd` applies
+`Match User` to the name typed at login, not the Unix username returned by NSS.
+Users can also log in with their provider username after a rename on releases
+that allow SSH alias logins (Ubuntu 24.04 requires the Unix username for SSH;
+Ubuntu 26.04 requires OpenSSH `1:10.2p1-2ubuntu3.7` or later —
+see [user management](explanation::user-management)). The patterns must cover
+every Unix username and provider alias users can use to log in, including all
+their domains. An alias outside the patterns can still use SSH keys. The first
+SSH connection using an alias authd has not learned yet can fail once even after
+authentication succeeds; see [user management](explanation::user-management).
+
+`sshd` evaluates `Match User` case-sensitively, while authd resolves login names
+case-insensitively. For example, `Match User *@example.com` does not match
+`Alice@Example.com`. If you need strict key revocation, disable
+`PubkeyAuthentication` globally and re-enable it only for local accounts or
+groups.
 ```
 
 #### SSH password authentication
@@ -139,6 +154,11 @@ This setup allows users managed by authd to log in through PAM.
 It also enables PAM-based login for local Unix accounts, even when
 `PasswordAuthentication no` is set.
 
+authd and its PAM module recognize the `sshd` PAM service by default. The
+service name can be set at build time, but arbitrary service names used at
+runtime are not detected automatically. If sshd uses a different PAM service
+name, build authd with that name so SSH-specific checks still apply.
+
 Administrators who want to deviate from the default SSH configuration and
 disallow password authentication for non-authd users can do so safely by using a
 match block that re-enables keyboard-interactive authentication only for authd
@@ -153,7 +173,9 @@ Match User *@example.com
 ```
 
 ```{note}
-Replace `@example.com` with the domain of your identity provider.
+Replace `@example.com` with the domain of your identity provider. As with
+[public key authentication](ref::ssh-public-key-authentication), `Match User`
+patterns must cover both Unix usernames and provider aliases.
 ```
 
 ### UID and GID conflicts
