@@ -23,7 +23,8 @@ const (
 	DbusBaseInterface string = "com.ubuntu.authd.Broker"
 
 	// LatestAPIVersion is the latest API version supported by authd.
-	LatestAPIVersion = 3
+	LatestAPIVersion     = 4
+	providerIDAPIVersion = 3
 )
 
 type dbusInterface struct {
@@ -210,19 +211,22 @@ func interfaceVersion(iface string) (int, error) {
 }
 
 // NewSession calls the corresponding method on the broker bus and returns the session ID and encryption key.
-// On API v3, the providerID (stable provider identifier) is passed so the broker can locate the
-// provider ID-keyed cache directory directly. v2 brokers receive only username, lang, and mode.
-func (b *dbusBroker) NewSession(ctx context.Context, username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
+// API v3 and later receive the stable provider ID so the broker can locate its cache directory.
+// API v4 also receives the existing Unix name, separately from the provider username.
+func (b *dbusBroker) NewSession(ctx context.Context, username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
 	iface, err := b.resolveInterface(ctx)
 	if err != nil {
 		return "", "", err
 	}
 
 	var call *dbus.Call
-	if iface.version < 3 {
+	switch {
+	case iface.version < providerIDAPIVersion:
 		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode)
-	} else {
+	case iface.version == providerIDAPIVersion:
 		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode, providerID)
+	default:
+		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode, providerID, unixUsername)
 	}
 	if err != nil {
 		return "", "", err
@@ -261,18 +265,23 @@ func (b *dbusBroker) SelectAuthenticationMode(ctx context.Context, sessionID, au
 	return uiLayoutInfo, nil
 }
 
-// IsAuthenticated calls the corresponding method on the broker bus and returns the user information and access.
-func (b *dbusBroker) IsAuthenticated(_ context.Context, sessionID, authenticationData string) (access, data string, err error) {
-	// We don’t want to cancel the context when the parent call is cancelled.
-	call, err := b.call(context.Background(), "IsAuthenticated", sessionID, authenticationData)
+// IsAuthenticated returns the result and the provider ID requirement of the API that replied.
+func (b *dbusBroker) IsAuthenticated(_ context.Context, sessionID, authenticationData string) (access, data string, requireProviderID bool, err error) {
+	// Cancellation is sent to the broker separately.
+	ctx := context.Background()
+	iface, err := b.resolveInterface(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
+	}
+	call, err := b.callOnInterface(ctx, iface, "IsAuthenticated", sessionID, authenticationData)
+	if err != nil {
+		return "", "", false, err
 	}
 	if err = call.Store(&access, &data); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
-	return access, data, nil
+	return access, data, iface.version >= providerIDAPIVersion, nil
 }
 
 // EndSession calls the corresponding method on the broker bus.
@@ -305,15 +314,15 @@ func (b *dbusBroker) UserPreCheck(ctx context.Context, username string) (userinf
 }
 
 // DeleteUser calls the corresponding method on the broker bus to delete broker side user data.
-// On API v3, the providerID (stable provider identifier) is passed so the broker can locate the
-// provider ID-keyed cache directory even after an email change. v2 brokers receive only the username.
+// On API v3 and later, the providerID (stable provider identifier) is passed so the broker can locate the
+// provider ID-keyed cache directory even after an email change. Older brokers receive only the username.
 func (b *dbusBroker) DeleteUser(ctx context.Context, username, providerID string) error {
 	iface, err := b.resolveInterface(ctx)
 	if err != nil {
 		return err
 	}
 
-	if iface.version < 3 {
+	if iface.version < providerIDAPIVersion {
 		_, err = b.callOnInterface(ctx, iface, "DeleteUser", username)
 	} else {
 		_, err = b.callOnInterface(ctx, iface, "DeleteUser", username, providerID)

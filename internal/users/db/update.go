@@ -193,27 +193,6 @@ func handleUsersToLocalGroupsUpdate(db queryable, uid uint32, localGroups []stri
 	return nil
 }
 
-// UpdateBrokerForUser updates the last broker the user successfully authenticated with.
-func (m *Manager) UpdateBrokerForUser(username, brokerID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	query := `UPDATE users SET broker_id = ? WHERE name = ?`
-	res, err := m.db.Exec(query, brokerID, username)
-	if err != nil {
-		return fmt.Errorf("failed to update broker for user: %w", err)
-	}
-	rowsAffected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return NewUserNotFoundError(username)
-	}
-
-	return nil
-}
-
 // UpdateLockedFieldForUser sets the "locked" field of a user record.
 func (m *Manager) UpdateLockedFieldForUser(username string, locked bool) error {
 	m.mu.Lock()
