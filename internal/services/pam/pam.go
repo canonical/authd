@@ -48,6 +48,10 @@ func ConfigDirs() []string {
 // simultaneously to bound memory usage.
 var authFailMaxTracked = 10000
 
+// lookupUserByName resolves a name through all NSS sources. It is a variable
+// so that tests can simulate other NSS sources.
+var lookupUserByName = user.Lookup
+
 // BruteForceMitigationConfig holds brute-force mitigation parameters for one PAM service context.
 type BruteForceMitigationConfig struct {
 	// AuthFailDelayThreshold is the number of consecutive authentication failures before
@@ -245,6 +249,9 @@ func (s Service) GetBroker(ctx context.Context, req *authd.GBRequest) (*authd.GB
 
 	// Both login names share the broker cached under the Unix account name.
 	if err == nil {
+		if rejectForeignNSSAccount(username, identity) != nil {
+			return &authd.GBResponse{Broker: brokers.LocalBrokerName}, nil
+		}
 		username = identity.Name
 	}
 	if b := s.brokerManager.BrokerForUser(username); b != nil {
@@ -347,6 +354,10 @@ func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *
 	}
 	storedBrokerID, userProviderID, unixUsername := "", "", ""
 	if identityErr == nil {
+		if err := rejectForeignNSSAccount(username, identity); err != nil {
+			log.Errorf(ctx, "SelectBroker: %v", err)
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
 		username = identity.Name
 		providerUsername = identity.ProviderUsername
 		if providerUsername == "" {
@@ -626,6 +637,31 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		Msg:     msg,
 		PamUser: uInfo.Name,
 	}, nil
+}
+
+// rejectForeignNSSAccount denies a login that used a name other than the
+// canonical Unix name when NSS resolves that name to a different account.
+// This happens when another NSS source gains a name after authd stored it as a
+// provider alias. sshd would then use the other account's UID while PAM
+// authenticated the authd account.
+func rejectForeignNSSAccount(loginName string, identity types.LoginIdentity) error {
+	loginName = strings.ToLower(loginName)
+	if loginName == "" || loginName == identity.Name {
+		return nil
+	}
+	usr, err := lookupUserByName(loginName)
+	if err != nil {
+		var unknown user.UnknownUserError
+		if errors.As(err, &unknown) {
+			return nil
+		}
+		return fmt.Errorf("could not check name %q in NSS: %w", loginName, err)
+	}
+	if usr.Uid != strconv.FormatUint(uint64(identity.UID), 10) {
+		return fmt.Errorf("name %q resolves to another account (UID %s) in NSS; log in with the Unix username %q",
+			loginName, usr.Uid, identity.Name)
+	}
+	return nil
 }
 
 // EndSession asks the broker associated with the sessionID to end the session.
