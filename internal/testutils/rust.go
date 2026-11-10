@@ -8,12 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/canonical/authd/internal/fileutils"
 	"github.com/canonical/authd/internal/testlog"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -94,11 +95,30 @@ func CanRunRustTests(coverageWanted bool) (err error) {
 // warmup, so their features and target dir (and thus cache keys) stay in sync.
 func RustNSSBuildArgs(targetDir string, extraFeatures ...string) []string {
 	features := append([]string{"integration_tests", "custom_socket"}, extraFeatures...)
+	return rustNSSBuildArgs(targetDir, features)
+}
+
+func rustNSSBuildArgs(targetDir string, features []string) []string {
 	return []string{"build", "--features", strings.Join(features, ","), "--target-dir", targetDir}
 }
 
 // BuildRustNSSLib builds the NSS library and links the compiled file to libPath.
 func BuildRustNSSLib(t *testing.T, disableCoverage bool, features ...string) (libPath string, rustCovEnv []string) {
+	t.Helper()
+
+	return buildRustNSSLib(t, disableCoverage, append([]string{"integration_tests", "custom_socket"}, features...))
+}
+
+// BuildRustNSSLibWithoutDBOverride builds the NSS library without the
+// integration_tests feature. The loaded library then leaves nsswitch.conf
+// alone, so tests can exercise the real NSS configuration.
+func BuildRustNSSLibWithoutDBOverride(t *testing.T, disableCoverage bool) (libPath string, rustCovEnv []string) {
+	t.Helper()
+
+	return buildRustNSSLib(t, disableCoverage, []string{"custom_socket"})
+}
+
+func buildRustNSSLib(t *testing.T, disableCoverage bool, features []string) (libPath string, rustCovEnv []string) {
 	t.Helper()
 
 	projectRoot := ProjectRoot()
@@ -113,8 +133,19 @@ func BuildRustNSSLib(t *testing.T, disableCoverage bool, features ...string) (li
 	require.NoError(t, err, "Setup: could not create Rust target dir")
 
 	rustDir := filepath.Join(projectRoot, "nss")
-	if !disableCoverage {
-		rustCovEnv = trackRustCoverage(t, target, rustDir)
+	var covWorkDir string
+	if !disableCoverage && CoverDirForTests() != "" {
+		coverRoot := filepath.Join(CoverDirForTests(), "rust-cov")
+		require.NoError(t, os.MkdirAll(coverRoot, 0700), "Setup: could not create Rust coverage dir")
+		covWorkDir, err = os.MkdirTemp(coverRoot, "build-")
+		require.NoError(t, err, "Setup: could not create Rust coverage work dir")
+		t.Cleanup(func() { _ = os.RemoveAll(covWorkDir) })
+		profileDir := filepath.Join(covWorkDir, "profiles")
+		require.NoError(t, os.MkdirAll(profileDir, 0700), "Setup: could not create Rust coverage profile dir")
+		rustCovEnv = []string{
+			"RUSTFLAGS=-C instrument-coverage",
+			"LLVM_PROFILE_FILE=" + filepath.Join(profileDir, "rust-%p-%m.profraw"),
+		}
 	}
 
 	t.Logf("Locking Rust target dir %s", target)
@@ -128,7 +159,7 @@ func BuildRustNSSLib(t *testing.T, disableCoverage bool, features ...string) (li
 
 	// Builds the nss library.
 	//nolint:gosec // G702 - test-only code; cargo path is from getCargoPath(), args are controlled.
-	cmd := exec.Command(cargo, RustNSSBuildArgs(target, features...)...)
+	cmd := exec.Command(cargo, rustNSSBuildArgs(target, features)...)
 	if TestVerbosity() > 0 {
 		cmd.Args = append(cmd.Args, "--verbose")
 	}
@@ -156,29 +187,33 @@ func BuildRustNSSLib(t *testing.T, disableCoverage bool, features ...string) (li
 	if err = fileutils.CopyFile(filepath.Join(target, "debug", "libnss_authd.so"), libPath); err != nil {
 		require.ErrorIs(t, err, os.ErrExist, "Setup: failed to create versioned link to the library")
 	}
+	if covWorkDir != "" {
+		binaryDir := filepath.Join(covWorkDir, "bin")
+		require.NoError(t, os.MkdirAll(binaryDir, 0700), "Setup: could not create Rust coverage binary dir")
+		require.NoError(t, fileutils.CopyFile(filepath.Join(target, "debug", "libnss_authd.so"),
+			filepath.Join(binaryDir, "libnss_authd.so")), "Setup: could not copy Rust NSS library for coverage")
+		registerRustCoverageCleanup(t, filepath.Join(covWorkDir, "profiles"), binaryDir,
+			filepath.Join(covWorkDir, "rust_coverage.json"), rustDir)
+	}
 
 	return libPath, rustCovEnv
 }
 
-// trackRustCoverage returns environment variables  so that following commands
-// runs with code coverage enabled.
-// This then allow coverage to run in parallel, as each subprocess will have its own environment.
-// You will need to call MergeCoverages() after m.Run().
-// If code coverage is not enabled, it still returns an empty slice.
-func trackRustCoverage(t *testing.T, target, src string) []string {
+var rustCoverageMu sync.Mutex
+
+// registerRustCoverageCleanup converts the profiles from one Rust build with
+// the matching instrumented binary and merges the result into the shared Go
+// coverage file.
+func registerRustCoverageCleanup(t *testing.T, profileDir, binaryDir, rustJSONCoverage, src string) {
 	t.Helper()
 
-	coverDir := CoverDirForTests()
-	if coverDir == "" {
-		return nil
-	}
-	coverDir = filepath.Join(coverDir, "rust-cov")
-
 	t.Cleanup(func() {
-		rustJSONCoverage := filepath.Join(coverDir, "rust_coverage.json")
+		rustCoverageMu.Lock()
+		defer rustCoverageMu.Unlock()
+
 		//nolint:gosec // G204 we define what we cover ourself
-		cmd := exec.Command("grcov", coverDir,
-			"--binary-path", filepath.Join(target, "debug"),
+		cmd := exec.Command("grcov", profileDir,
+			"--binary-path", binaryDir,
 			"--source-dir", src,
 			"--ignore-not-existing",
 			"--ignore=**/build.rs",
@@ -186,7 +221,7 @@ func trackRustCoverage(t *testing.T, target, src string) []string {
 			"--ignore=**/testutils/**",
 			"-t", "covdir",
 			"-o", rustJSONCoverage)
-		cmd.Env = append(os.Environ(), "LLVM_PROFILE_FILE="+coverDir)
+		cmd.Env = append(os.Environ(), "LLVM_PROFILE_FILE="+filepath.Join(filepath.Dir(profileDir), "grcov.profraw"))
 
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "Teardown: could not convert coverage to json format: %s", out)
@@ -198,19 +233,59 @@ func trackRustCoverage(t *testing.T, target, src string) []string {
 		err = json.Unmarshal(d, &results)
 		require.NoError(t, err, "Teardown: decode our json coverage file")
 
-		// This is the destination file for rust coverage in go format.
-		outF, err := os.Create(filepath.Join(coverDir, "rust2go_coverage"))
-		require.NoErrorf(t, err, "Teardown: failed opening output golang compatible cover file: %s", err)
-		defer func() { assert.NoError(t, outF.Close(), "Teardown: can’t close golang compatible cover file") }()
-
-		// Scan our results to write to it.
+		outF, err := os.CreateTemp(filepath.Dir(profileDir), "rust2go-")
+		require.NoErrorf(t, err, "Teardown: failed opening temporary golang compatible cover file: %s", err)
+		outPath := outF.Name()
+		defer func() { _ = os.Remove(outPath) }()
 		scan(t, results, fqdnToPath(t, src), outF)
-	})
+		require.NoError(t, outF.Close(), "Teardown: can’t close temporary golang compatible cover file")
 
-	return []string{
-		"RUSTFLAGS=-C instrument-coverage",
-		"LLVM_PROFILE_FILE=" + filepath.Join(coverDir, "rust-%p-%m.profraw"),
+		mergeGoCoverageFiles(t, filepath.Join(CoverDirForTests(), "rust-cov", "rust2go_coverage"), outPath)
+	})
+}
+
+func mergeGoCoverageFiles(t *testing.T, dst, src string) {
+	t.Helper()
+
+	lines := make(map[string]string)
+	add := func(path string) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return
+			}
+			require.NoError(t, err, "Teardown: can't read coverage file %q", path)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line == "" {
+				continue
+			}
+			split := strings.LastIndexByte(line, ' ')
+			if split < 0 {
+				continue
+			}
+			key, count := line[:split], line[split+1:]
+			if count != "0" {
+				count = "1"
+			}
+			if lines[key] != "1" {
+				lines[key] = count
+			}
+		}
 	}
+	add(dst)
+	add(src)
+
+	keys := make([]string, 0, len(lines))
+	for key := range lines {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var out strings.Builder
+	for _, key := range keys {
+		fmt.Fprintf(&out, "%s %s\n", key, lines[key])
+	}
+	require.NoError(t, os.WriteFile(dst, []byte(out.String()), 0600), "Teardown: can't write combined coverage file")
 }
 
 // scan iterates over children files and folders elements recursively.
