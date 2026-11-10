@@ -23,7 +23,8 @@ const (
 	DbusBaseInterface string = "com.ubuntu.authd.Broker"
 
 	// LatestAPIVersion is the latest API version supported by authd.
-	LatestAPIVersion = 3
+	LatestAPIVersion     = 4
+	providerIDAPIVersion = 3
 )
 
 type dbusInterface struct {
@@ -210,19 +211,22 @@ func interfaceVersion(iface string) (int, error) {
 }
 
 // NewSession calls the corresponding method on the broker bus and returns the session ID and encryption key.
-// On API v3, the providerID (stable provider identifier) is passed so the broker can locate the
-// provider ID-keyed cache directory directly. v2 brokers receive only username, lang, and mode.
-func (b *dbusBroker) NewSession(ctx context.Context, username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
+// API v3 and later receive the stable provider ID so the broker can locate its cache directory.
+// API v4 also receives the existing Unix name, separately from the provider username.
+func (b *dbusBroker) NewSession(ctx context.Context, username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
 	iface, err := b.resolveInterface(ctx)
 	if err != nil {
 		return "", "", err
 	}
 
 	var call *dbus.Call
-	if iface.version < 3 {
+	switch {
+	case iface.version < providerIDAPIVersion:
 		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode)
-	} else {
+	case iface.version == providerIDAPIVersion:
 		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode, providerID)
+	default:
+		call, err = b.callOnInterface(ctx, iface, "NewSession", username, lang, mode, providerID, unixUsername)
 	}
 	if err != nil {
 		return "", "", err
@@ -305,15 +309,15 @@ func (b *dbusBroker) UserPreCheck(ctx context.Context, username string) (userinf
 }
 
 // DeleteUser calls the corresponding method on the broker bus to delete broker side user data.
-// On API v3, the providerID (stable provider identifier) is passed so the broker can locate the
-// provider ID-keyed cache directory even after an email change. v2 brokers receive only the username.
+// On API v3 and later, the providerID (stable provider identifier) is passed so the broker can locate the
+// provider ID-keyed cache directory even after an email change. Older brokers receive only the username.
 func (b *dbusBroker) DeleteUser(ctx context.Context, username, providerID string) error {
 	iface, err := b.resolveInterface(ctx)
 	if err != nil {
 		return err
 	}
 
-	if iface.version < 3 {
+	if iface.version < providerIDAPIVersion {
 		_, err = b.callOnInterface(ctx, iface, "DeleteUser", username)
 	} else {
 		_, err = b.callOnInterface(ctx, iface, "DeleteUser", username, providerID)
@@ -384,6 +388,14 @@ func (b *dbusBroker) brokerOwner(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("could not determine broker D-Bus owner: %w", err)
 	}
 	return owner, nil
+}
+
+func (b *dbusBroker) requiresStableProviderIDForNewUsers() (bool, error) {
+	iface, err := b.resolveInterface(context.Background())
+	if err != nil {
+		return false, fmt.Errorf("could not determine broker API version: %w", err)
+	}
+	return iface.version >= providerIDAPIVersion, nil
 }
 
 // call is an abstraction over dbus calls to ensure we wrap the returned error to an ErrorToDisplay.

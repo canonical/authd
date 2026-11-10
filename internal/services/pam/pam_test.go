@@ -149,7 +149,7 @@ func TestGetBroker(t *testing.T) {
 
 			dbDir := t.TempDir()
 
-			// We have to replace MOCKBROKERID with our generated broker id.
+			// Replace the mock broker ID placeholder with its generated ID.
 			f, err := os.Open(filepath.Join(testutils.TestFamilyPath(t), "get-broker.db"))
 			require.NoError(t, err, "Setup: could not open fixture database file")
 			defer f.Close()
@@ -265,6 +265,306 @@ func TestSelectBroker(t *testing.T) {
 			golden.CheckOrUpdate(t, got)
 		})
 	}
+}
+
+// The mock uses the same session ID for both ID-bearing and legacy accounts.
+func TestSelectBrokerPassesExistingUnixName(t *testing.T) {
+	const providerUsername = "ns_check_unix_name@example.com"
+	const unixUsername = "unix-" + providerUsername
+	for _, providerID := range []string{"provider-id", ""} {
+		t.Run("ProviderID="+providerID, func(t *testing.T) {
+			m := newPamManagerWithUser(t, unixUsername, providerUsername, providerID)
+			client := newPamClient(t, m, globalBrokerManager)
+			for _, loginName := range []string{unixUsername, providerUsername} {
+				sessionID := selectBrokerForTest(t, client, loginName)
+				_, err := client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+				require.NoError(t, err)
+			}
+		})
+	}
+	client := newPamClient(t, nil, globalBrokerManager)
+	sessionID := selectBrokerForTest(t, client, "ns_check_new_user@example.com")
+	_, err := client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+}
+
+func TestAuthenticationWithDistinctProviderUsername(t *testing.T) {
+	t.Parallel()
+
+	m, err := users.NewManager(users.DefaultConfig, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Stop() })
+	client := newPamClient(t, m, globalBrokerManager)
+
+	const unixName = "ia_info_distinct_provider_username@example.com"
+	sessionID := selectBrokerForTest(t, client, unixName)
+	response, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess())
+	require.Equal(t, unixName, response.GetPamUser())
+	stored, err := userstestutils.DBManager(m).UserByName(unixName)
+	require.NoError(t, err)
+	require.Equal(t, "provider-"+unixName, stored.ProviderUsername)
+	byAlias, err := m.UserByLoginName(stored.ProviderUsername)
+	require.NoError(t, err)
+	require.Equal(t, unixName, byAlias.Name)
+	require.Equal(t, stored.UID, byAlias.UID)
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+}
+
+func TestProviderUsernameChangeWithStableIDResolvesCanonicalAccount(t *testing.T) {
+	t.Parallel()
+
+	unixUsername := "unix-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	oldProviderUsername := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) +
+		testutils.IDSeparator + "ia_info_mismatching_user_name@example.com"
+	providerID := "providerid-different_username@example.com"
+	m := newPamManagerWithUser(t, unixUsername, oldProviderUsername, providerID)
+	client := newPamClient(t, m, globalBrokerManager)
+
+	for _, username := range []string{unixUsername, oldProviderUsername} {
+		got, err := client.GetBroker(context.Background(), &authd.GBRequest{Username: username})
+		require.NoError(t, err)
+		require.Equal(t, mockBrokerGeneratedID, got.GetBroker(),
+			"both names should resolve to the broker bound to the Unix account")
+	}
+
+	firstSession := selectBrokerForTest(t, client, oldProviderUsername)
+	require.Contains(t, firstSession, oldProviderUsername,
+		"the broker session should use the stored provider username, not the Unix alias")
+
+	response, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: firstSession})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess())
+	require.Equal(t, unixUsername, response.GetPamUser(),
+		"the PAM client needs the Unix username for NSS/OpenSSH consistency")
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: firstSession})
+	require.NoError(t, err)
+
+	stored, err := userstestutils.DBManager(m).UserByName(unixUsername)
+	require.NoError(t, err)
+	require.Equal(t, unixUsername, stored.Name, "provider username changes must not rename the Unix account")
+	require.Equal(t, "different_username@example.com", stored.ProviderUsername,
+		"the authenticated provider name should replace the legacy alias")
+	require.Equal(t, providerID, stored.ProviderID,
+		"the stable provider ID should remain tied to the canonical account")
+
+	_, err = m.UserByName(oldProviderUsername)
+	require.Error(t, err, "the exact Unix-name API must not resolve a provider alias")
+	newIdentity, err := m.LoginIdentityByName("different_username@example.com")
+	require.NoError(t, err)
+	require.Equal(t, unixUsername, newIdentity.Name)
+
+	newBroker, err := client.GetBroker(context.Background(), &authd.GBRequest{Username: "different_username@example.com"})
+	require.NoError(t, err)
+	require.Equal(t, mockBrokerGeneratedID, newBroker.GetBroker(),
+		"the updated provider alias should reuse the canonical account's broker selection")
+	oldBroker, err := client.GetBroker(context.Background(), &authd.GBRequest{Username: oldProviderUsername})
+	require.NoError(t, err)
+	require.Empty(t, oldBroker.GetBroker(), "the old alias must not retain a stale broker cache entry")
+
+	// Locking through either alias affects the same account.
+	require.NoError(t, m.LockUser("different_username@example.com"))
+	locked, err := m.IsUserLocked(unixUsername)
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	secondSession := selectBrokerForTest(t, client, unixUsername)
+	_, err = client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: secondSession})
+	require.ErrorContains(t, err, "is locked",
+		"authentication through the canonical name must honor a lock set through the provider alias")
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: secondSession})
+	require.NoError(t, err)
+}
+
+// The mock broker uses a fixed session ID for this fixture, so don't run this test in parallel.
+func TestProviderUsernameCollisionKeepsExistingAliasForMatchingIdentity(t *testing.T) {
+	unixUsername := "unix-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	oldProviderUsername := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) +
+		testutils.IDSeparator + "ia_info_mismatching_user_name@example.com"
+	providerID := "providerid-different_username@example.com"
+	m := newPamManagerWithUser(t, unixUsername, oldProviderUsername, providerID)
+
+	conflictingUsername := "different_username@example.com"
+	conflictingUser := db.UserRow{
+		Name:             conflictingUsername,
+		UID:              2222,
+		GID:              2222,
+		Dir:              "/home/" + conflictingUsername,
+		Shell:            "/bin/bash",
+		BrokerID:         mockBrokerGeneratedID,
+		ProviderID:       "providerid-former-employee",
+		ProviderUsername: conflictingUsername,
+	}
+	group := db.GroupRow{Name: conflictingUsername, GID: conflictingUser.GID, UGID: conflictingUsername}
+	require.NoError(t, userstestutils.DBManager(m).UpdateUserEntry(conflictingUser, []db.GroupRow{group}, nil))
+
+	client := newPamClient(t, m, globalBrokerManager)
+	sessionID := selectBrokerForTest(t, client, oldProviderUsername)
+	response, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess(),
+		"a matching stable identity and session should allow login despite an alias collision")
+	require.Equal(t, unixUsername, response.GetPamUser())
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	stored, err := userstestutils.DBManager(m).UserByName(unixUsername)
+	require.NoError(t, err)
+	require.Equal(t, oldProviderUsername, stored.ProviderUsername,
+		"keep the existing alias when the new provider username belongs to another account")
+	other, err := userstestutils.DBManager(m).UserByName(conflictingUsername)
+	require.NoError(t, err)
+	require.Equal(t, "providerid-former-employee", other.ProviderID,
+		"the account that owns the conflicting name must remain unchanged")
+
+	conflictingSession := selectBrokerForTest(t, client, conflictingUsername)
+	_, err = client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: conflictingSession})
+	require.ErrorContains(t, err, "conflicts with the selected account",
+		"a login using the conflicting account name must still be denied")
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: conflictingSession})
+	require.NoError(t, err)
+}
+
+func TestProviderIDRenameCleansUpPreAuthEntry(t *testing.T) {
+	t.Parallel()
+
+	unixUsername := "unix-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	preAuthUsername := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) + "@example.com"
+	oldProviderUsername := "old-" + preAuthUsername
+	providerID := "providerid-" + preAuthUsername
+	m := newPamManagerWithUser(t, unixUsername, oldProviderUsername, providerID)
+
+	preAuthUID, err := m.RegisterUserPreAuth(preAuthUsername)
+	require.NoError(t, err, "Setup: could not register the provider username as a pre-auth user")
+
+	client := newPamClient(t, m, globalBrokerManager)
+	sessionID := selectBrokerForTest(t, client, preAuthUsername)
+
+	response, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess())
+	require.Equal(t, unixUsername, response.GetPamUser(),
+		"authentication must return the existing Unix account")
+
+	stored, err := userstestutils.DBManager(m).UserByName(unixUsername)
+	require.NoError(t, err)
+	require.Equal(t, preAuthUsername, stored.ProviderUsername,
+		"the new provider username must be saved so the next login uses the account UID")
+
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	_, err = m.UserByID(preAuthUID)
+	require.Error(t, err, "the temporary provider-name record must be removed")
+	allUsers, err := m.AllUsers()
+	require.NoError(t, err)
+	require.Len(t, allUsers, 1, "the temporary provider name must not duplicate NSS enumeration")
+	require.Equal(t, unixUsername, allUsers[0].Name)
+}
+
+func TestNewUserAuthenticationKeepsPreAuthUID(t *testing.T) {
+	t.Parallel()
+
+	m, err := users.NewManager(users.DefaultConfig, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err, "Setup: could not create user manager")
+	t.Cleanup(func() { _ = m.Stop() })
+
+	username := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) + "@example.com"
+	preAuthUID, err := m.RegisterUserPreAuth(username)
+	require.NoError(t, err, "Setup: could not register the user for pre-authentication")
+
+	client := newPamClient(t, m, globalBrokerManager)
+	sessionID := selectBrokerForTest(t, client, username)
+	response, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess(),
+		"a new account should keep the temporary UID sshd already looked up")
+	require.Equal(t, username, response.GetPamUser())
+
+	stored, err := userstestutils.DBManager(m).UserByName(username)
+	require.NoError(t, err)
+	require.Equal(t, preAuthUID, stored.UID)
+
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+}
+
+func TestAuthenticationSessionsUseUnixUsername(t *testing.T) {
+	t.Parallel()
+
+	unixUsername := "unix-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	providerUsername := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) +
+		testutils.IDSeparator + "ia_denied@example.com"
+	m := newPamManagerWithUser(t, unixUsername, providerUsername, "")
+	connectionIDs := make(chan string, 2)
+	conn, _ := newPamServerWithPermissions(t, m, globalBrokerManager, rootPermissionManager(), pam.DefaultConfig, nil,
+		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if _, ok := req.(*authd.SBRequest); ok {
+				id, _ := permissions.ConnectionID(ctx)
+				connectionIDs <- id
+			}
+			return handler(ctx, req)
+		})
+	client := authd.NewPAMClient(conn)
+
+	for _, username := range []string{providerUsername, unixUsername} {
+		sessionID := selectBrokerForTest(t, client, username)
+		_, gotUsername, _, err := globalBrokerManager.OwnedSession(sessionID, <-connectionIDs)
+		require.NoError(t, err)
+		require.Equal(t, unixUsername, gotUsername,
+			"session aliases should be tracked under the Unix username")
+
+		_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+		require.NoError(t, err)
+	}
+}
+
+func TestAuthenticationRejectsProviderIDConflict(t *testing.T) {
+	t.Parallel()
+
+	unixUsername := "unix-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	providerUsername := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "_")) +
+		testutils.IDSeparator + "ia_info_mismatching_user_name@example.com"
+	m := newPamManagerWithUser(t, unixUsername, providerUsername, "stored-provider-id")
+	client := newPamClient(t, m, globalBrokerManager)
+
+	sessionID := selectBrokerForTest(t, client, providerUsername)
+	_, err := client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.ErrorContains(t, err, "conflicts with the stored identity",
+		"an authenticated provider ID must not be merged into an account with a different stable ID")
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	stored, err := userstestutils.DBManager(m).UserByName(unixUsername)
+	require.NoError(t, err)
+	require.Equal(t, "stored-provider-id", stored.ProviderID)
+	require.Equal(t, providerUsername, stored.ProviderUsername)
+}
+
+func TestAuthenticationRejectsNewAPIV3UserWithoutProviderID(t *testing.T) {
+	t.Parallel()
+
+	m, err := users.NewManager(users.DefaultConfig, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err, "Setup: could not create user manager")
+	t.Cleanup(func() { _ = m.Stop() })
+
+	client := newPamClient(t, m, globalBrokerManager)
+	username := "ia_info_no_provider_id@example.com"
+	sessionID := selectBrokerForTest(t, client, username)
+
+	_, err = client.IsAuthenticated(context.Background(), &authd.IARequest{SessionId: sessionID})
+	require.ErrorContains(t, err, "did not provide a provider ID",
+		"an API v3 broker must provide a stable ID for new users")
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	_, err = m.UserByName(username)
+	require.Error(t, err, "a new account without the required provider ID must not be created")
 }
 
 func TestGetAuthenticationModes(t *testing.T) {
@@ -467,7 +767,10 @@ func TestIsAuthenticated(t *testing.T) {
 
 			dbDir := t.TempDir()
 			if tc.existingDB != "" {
-				err := db.Z_ForTests_CreateDBFromYAML(filepath.Join(testutils.TestFamilyPath(t), tc.existingDB), dbDir)
+				data, err := os.ReadFile(filepath.Join(testutils.TestFamilyPath(t), tc.existingDB))
+				require.NoError(t, err, "Setup: could not read database from testdata")
+				data = bytes.ReplaceAll(data, []byte("MOCKBROKERID"), []byte(mockBrokerGeneratedID))
+				err = db.Z_ForTests_CreateDBFromYAMLReader(bytes.NewReader(data), dbDir)
 				require.NoError(t, err, "Setup: could not create database from testdata")
 			}
 
@@ -782,6 +1085,43 @@ func TestIsAuthenticated_FailDelayTrackerFull(t *testing.T) {
 		"first failure for new user should be delayed when tracker is full")
 }
 
+func newPamManagerWithUser(t *testing.T, unixUsername, providerUsername, providerID string) *users.Manager {
+	t.Helper()
+
+	m, err := users.NewManager(users.DefaultConfig, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err, "Setup: could not create user manager")
+	t.Cleanup(func() { _ = m.Stop() })
+
+	row := db.UserRow{
+		Name:             unixUsername,
+		UID:              1111,
+		GID:              1111,
+		Dir:              "/home/" + unixUsername,
+		Shell:            "/bin/bash",
+		BrokerID:         mockBrokerGeneratedID,
+		ProviderID:       providerID,
+		ProviderUsername: providerUsername,
+	}
+	group := db.GroupRow{Name: unixUsername, GID: row.GID, UGID: unixUsername}
+	require.NoError(t, userstestutils.DBManager(m).UpdateUserEntry(row, []db.GroupRow{group}, nil),
+		"Setup: could not create an authd user")
+
+	return m
+}
+
+func selectBrokerForTest(t *testing.T, client authd.PAMClient, username string) string {
+	t.Helper()
+
+	response, err := client.SelectBroker(context.Background(), &authd.SBRequest{
+		BrokerId: mockBrokerGeneratedID,
+		Username: username,
+		Mode:     authd.SessionMode_LOGIN,
+	})
+	require.NoError(t, err, "Setup: could not start a broker session")
+	return response.GetSessionId()
+}
+
 func TestIDGeneration(t *testing.T) {
 	t.Parallel()
 	usernamePrefix := t.Name()
@@ -937,7 +1277,7 @@ func newPamClientWithPermissions(t *testing.T, m *users.Manager, brokerManager *
 }
 
 // newPamServerWithPermissions is like [newPamServerWithConnectionHandler], but uses the given permission manager.
-func newPamServerWithPermissions(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, pm *permissions.Manager, cfg pam.Config, connectionClosed func()) (conn *grpc.ClientConn, socketPath string) {
+func newPamServerWithPermissions(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, pm *permissions.Manager, cfg pam.Config, connectionClosed func(), interceptors ...grpc.UnaryServerInterceptor) (conn *grpc.ClientConn, socketPath string) {
 	t.Helper()
 
 	// socket path is limited in length.
@@ -966,7 +1306,7 @@ func newPamServerWithPermissions(t *testing.T, m *users.Manager, brokerManager *
 				connectionClosed()
 			}
 		})),
-		grpc.ChainUnaryInterceptor(errmessages.RedactErrorInterceptor))
+		grpc.ChainUnaryInterceptor(append(interceptors, errmessages.RedactErrorInterceptor)...))
 	authd.RegisterPAMServer(grpcServer, pamService)
 	done := make(chan struct{})
 	go func() {
@@ -1077,8 +1417,10 @@ func TestUserRequestsAreOnlyAllowedToRootOrTheUser(t *testing.T) {
 	require.NoError(t, err, "Setup: could not parse the current user UID")
 
 	const (
-		authdUser      = "authd-user@example.com"
-		otherAuthdUser = "other-authd-user@example.com"
+		authdUser       = "authd-user@example.com"
+		otherAuthdUser  = "other-authd-user@example.com"
+		authdAlias      = "authd-alias@example.com"
+		otherAuthdAlias = "other-authd-alias@example.com"
 	)
 
 	// The same error is returned for any other user, so that it does not
@@ -1099,10 +1441,12 @@ func TestUserRequestsAreOnlyAllowedToRootOrTheUser(t *testing.T) {
 		"Allowed_for_the_user_itself":                 {username: currentUser.Username, wantBroker: brokers.LocalBrokerName},
 		"Allowed_for_the_user_itself_in_another_case": {username: strings.ToUpper(currentUser.Username), wantBroker: brokers.LocalBrokerName},
 		"Allowed_for_an_authd_user_itself":            {username: authdUser, wantBroker: mockBrokerGeneratedID},
+		"Allowed_for_the_provider_alias":              {username: authdAlias, wantBroker: mockBrokerGeneratedID},
 
 		"Denied_for_an_existing_user":                        {username: "root", wantDenied: true},
 		"Denied_for_a_non_existing_user":                     {username: "no-such-user@example.com", wantDenied: true},
 		"Denied_for_another_authd_user":                      {username: otherAuthdUser, wantDenied: true},
+		"Denied_for_another_authd_users_provider_alias":      {username: otherAuthdAlias, wantDenied: true},
 		"Denied_for_another_authd_user_with_a_cached_broker": {username: otherAuthdUser, cachedBroker: true, wantDenied: true},
 		"Denied_for_an_authd_user_with_the_name_of_the_user": {username: currentUser.Username, shadowCurrentUser: true, wantDenied: true},
 	}
@@ -1117,23 +1461,26 @@ func TestUserRequestsAreOnlyAllowedToRootOrTheUser(t *testing.T) {
 			}
 
 			dbUsers := []struct {
-				name string
-				uid  uint64
+				name, alias string
+				uid         uint64
 			}{
-				{authdUser, currentUID},
-				{otherAuthdUser, currentUID + 1},
+				{authdUser, authdAlias, currentUID},
+				{otherAuthdUser, otherAuthdAlias, currentUID + 1},
 			}
 			if tc.shadowCurrentUser {
 				dbUsers = append(dbUsers, struct {
-					name string
-					uid  uint64
-				}{currentUser.Username, currentUID + 2})
+					name, alias string
+					uid         uint64
+				}{currentUser.Username, "", currentUID + 2})
 			}
 			var dbYAML strings.Builder
 			dbYAML.WriteString("users:\n")
 			for i, u := range dbUsers {
 				fmt.Fprintf(&dbYAML, "    - name: %s\n      uid: %d\n      gid: %d\n      broker_id: %s\n",
 					u.name, u.uid, 55550+i, mockBrokerGeneratedID)
+				if u.alias != "" {
+					fmt.Fprintf(&dbYAML, "      provider_username: %s\n", u.alias)
+				}
 			}
 			dbYAML.WriteString("groups:\n")
 			for i := range dbUsers {
@@ -1143,7 +1490,8 @@ func TestUserRequestsAreOnlyAllowedToRootOrTheUser(t *testing.T) {
 			dbDir := t.TempDir()
 			err := db.Z_ForTests_CreateDBFromYAMLReader(strings.NewReader(dbYAML.String()), dbDir)
 			require.NoError(t, err, "Setup: could not create database")
-			m, err := users.NewManager(users.DefaultConfig, dbDir)
+			m, err := users.NewManager(users.DefaultConfig, dbDir,
+				users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
 			require.NoError(t, err, "Setup: could not create user manager")
 			t.Cleanup(func() { _ = m.Stop() })
 
