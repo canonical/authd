@@ -199,7 +199,7 @@ func TestPreAuthRejectsUIDOwnedByAnotherUser(t *testing.T) {
 			owner, _ := preAuthOwner(t)
 			uid, err := m.RegisterUserPreAuth("alice@example.com", owner)
 			require.NoError(t, err)
-			bob := db.NewUserRow("bob@example.com", uid, uid, "", "/nonexistent", "/bin/bash", "", "")
+			bob := db.NewUserRow("bob@example.com", uid, uid, "", "/nonexistent", "/bin/bash", "", "", "bob@example.com")
 			require.NoError(t, userstestutils.DBManager(m).UpdateUserEntry(bob,
 				[]db.GroupRow{db.NewGroupRow(bob.Name, uid, bob.Name)}, nil),
 				"simulate a downgrade or offline database edit")

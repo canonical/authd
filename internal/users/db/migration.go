@@ -11,6 +11,8 @@ import (
 	"github.com/canonical/authd/log"
 )
 
+const schemaVersionWithProviderUsername = 4
+
 type schemaMigration struct {
 	description string
 	migrate     func(*Manager) error
@@ -133,6 +135,46 @@ var schemaMigrations = []schemaMigration{
 			if exists {
 				log.Debug(context.Background(), "'provider_id' column already exists in users table, ensured provider ID index")
 			}
+			return nil
+		},
+	},
+	{
+		description: "Add provider username to users table",
+		migrate: func(m *Manager) (err error) {
+			tx, err := m.db.Begin()
+			if err != nil {
+				return fmt.Errorf("failed to start transaction: %w", err)
+			}
+
+			defer func() {
+				err = commitOrRollBackTransaction(err, tx)
+			}()
+
+			var exists bool
+			err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'provider_username')").Scan(&exists)
+			if err != nil {
+				return fmt.Errorf("failed to check if 'provider_username' column exists: %w", err)
+			}
+			if !exists {
+				if _, err = tx.Exec(`ALTER TABLE users ADD COLUMN provider_username TEXT NOT NULL DEFAULT ''`); err != nil {
+					return fmt.Errorf("failed to add 'provider_username' column to users table: %w", err)
+				}
+			}
+
+			// Backfill empty provider usernames from the Unix name, skipping names that
+			// another user already uses so retrying the migration stays safe.
+			_, err = tx.Exec(`
+				UPDATE users SET provider_username = name
+				WHERE (provider_username IS NULL OR provider_username = '')
+					AND NOT EXISTS (SELECT 1 FROM users AS other WHERE other.provider_username = users.name)`)
+			if err != nil {
+				return fmt.Errorf("failed to backfill provider usernames: %w", err)
+			}
+
+			if _, err = tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS "idx_user_provider_username" ON users ("provider_username") WHERE provider_username != ''`); err != nil {
+				return fmt.Errorf("failed to create unique provider username index: %w", err)
+			}
+
 			return nil
 		},
 	},
