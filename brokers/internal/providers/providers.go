@@ -27,7 +27,8 @@ type Provider interface {
 	VerifyUsername(requestedUsername, authenticatedUsername string) error
 }
 
-// GroupFetcher is implemented by providers that can fetch group memberships from the identity provider.
+// GroupFetcher is implemented by providers that fetch group memberships and
+// any configured Unix GID data needed by enrichment.
 type GroupFetcher interface {
 	GetGroups(
 		ctx context.Context,
@@ -37,7 +38,7 @@ type GroupFetcher interface {
 		providerMetadata map[string]interface{},
 		deviceRegistrationData []byte,
 		needsAccessTokenForGraphAPI bool,
-	) ([]info.Group, error)
+	) (info.GroupFetchResult, error)
 }
 
 // MetadataProvider is implemented by providers that supply extra metadata or token fields.
@@ -80,6 +81,12 @@ type UserDisabledChecker interface {
 // fallback when the delegated token cannot be used against the Graph API.
 type GraphClientSecretSetter interface {
 	SetGraphClientSecret(secret string)
+}
+
+// UnixGIDAttributeSetter is implemented by providers that read a Unix GID
+// extension attribute from the groups they fetch.
+type UnixGIDAttributeSetter interface {
+	SetUnixGIDAttribute(attribute string)
 }
 
 // Capability is an optional interface that allows a Provider to expose optional

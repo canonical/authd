@@ -31,6 +31,8 @@ import (
 	msgraphsdk "github.com/microsoftgraph/msgraph-sdk-go"
 	msgraphauth "github.com/microsoftgraph/msgraph-sdk-go-core/authentication"
 	msgraphmodels "github.com/microsoftgraph/msgraph-sdk-go/models"
+	"github.com/microsoftgraph/msgraph-sdk-go/models/odataerrors"
+	msgraphusers "github.com/microsoftgraph/msgraph-sdk-go/users"
 	"golang.org/x/oauth2"
 )
 
@@ -39,9 +41,11 @@ func init() {
 }
 
 const (
-	localGroupPrefix   = "linux-"
-	defaultMSGraphHost = "graph.microsoft.com"
-	msgraphAPIVersion  = "v1.0"
+	localGroupPrefix             = "linux-"
+	defaultMSGraphHost           = "graph.microsoft.com"
+	msgraphAPIVersion            = "v1.0"
+	graphGroupMemberReadAllScope = "GroupMember.Read.All"
+	graphUserReadScope           = "User.Read"
 )
 
 type graphAccessTokenAcquirer func(
@@ -66,20 +70,31 @@ type Provider struct {
 	graphAccessTokenAcquirerForTests graphAccessTokenAcquirer
 
 	// graphClientSecret, when non-empty, enables the app-only (client credentials)
-	// path for group lookups. The secret belongs to the same client_id configured
-	// in [oidc]; the app must have the GroupMember.Read.All *Application* permission
-	// admin-consented in Entra. Populated by SetGraphClientSecret after parsing config.
+	// path for group and Unix UID lookups. The secret belongs to the same client_id
+	// configured in [oidc]; the app must have the GroupMember.Read.All (for groups)
+	// and User.Read.All (for Unix UIDs) *Application* permissions admin-consented in
+	// Entra. Populated by SetGraphClientSecret after parsing config.
 	graphClientSecret string
 
 	// Used as the token scopes of the access token for the Microsoft Graph API in tests.
 	tokenScopesForGraphAPI []string
+
+	// unixGIDAttribute is the configured Graph extension attribute that holds
+	// a group's Unix GID. Set once at startup and never changed afterwards.
+	unixGIDAttribute string
 }
 
-// SetGraphClientSecret stores the OIDC app's client secret so that GetGroups can
-// fall back to the app-only (client credentials) Graph API path when the
-// user's delegated token lacks the GroupMember.Read.All scope.
+// SetGraphClientSecret stores the OIDC app's client secret so that GetGroups and
+// EnrichUserWithUnixAttributes can fall back to the app-only (client credentials)
+// Graph API path when the user's delegated token lacks the required Graph scope.
 func (p *Provider) SetGraphClientSecret(secret string) {
 	p.graphClientSecret = secret
+}
+
+// SetUnixGIDAttribute stores the Graph extension attribute that holds a group's
+// Unix GID. It is set once at startup and used by GetGroups.
+func (p *Provider) SetUnixGIDAttribute(attribute string) {
+	p.unixGIDAttribute = attribute
 }
 
 const (
@@ -248,14 +263,14 @@ func (p *Provider) GetGroups(
 	providerMetadata map[string]interface{},
 	deviceRegistrationDataJSON []byte,
 	needsAccessTokenForGraphAPI bool,
-) ([]info.Group, error) {
+) (info.GroupFetchResult, error) {
 	accessTokenStr := token.AccessToken
 	accessTokenHasGraphScope := false
 	// Parse early to check whether the token already carries the required graph scope.
 	accessToken, _, parseErr := new(jwt.Parser).ParseUnverified(accessTokenStr, jwt.MapClaims{})
 	if parseErr == nil {
 		if scopes, scopeErr := p.getTokenScopes(accessToken); scopeErr == nil {
-			accessTokenHasGraphScope = slices.Contains(scopes, "GroupMember.Read.All")
+			accessTokenHasGraphScope = slices.Contains(scopes, graphGroupMemberReadAllScope)
 		}
 	}
 
@@ -273,7 +288,7 @@ func (p *Provider) GetGroups(
 	// take the app-only path.
 	if p.graphClientSecret != "" && !accessTokenHasGraphScope && !needsAccessTokenForGraphAPI {
 		if parseErr != nil {
-			return nil, fmt.Errorf("failed to parse access token for client credentials group lookup: %w", parseErr)
+			return info.GroupFetchResult{}, fmt.Errorf("failed to parse access token for client credentials group lookup: %w", parseErr)
 		}
 		oid, oidErr := p.getOIDFromToken(accessToken)
 		if oidErr != nil {
@@ -293,8 +308,8 @@ func (p *Provider) GetGroups(
 		var data himmelblau.DeviceRegistrationData
 		err := json.Unmarshal(deviceRegistrationDataJSON, &data)
 		if err != nil {
-			log.Noticef(ctx, "Device registration JSON data: %s", deviceRegistrationDataJSON)
-			return nil, fmt.Errorf("failed to unmarshal device registration data: %v", err)
+			log.Noticef(ctx, "Could not decode device registration data: %v", err)
+			return info.GroupFetchResult{}, fmt.Errorf("failed to unmarshal device registration data: %v", err)
 		}
 
 		tenantID := tenantID(issuerURL)
@@ -302,7 +317,7 @@ func (p *Provider) GetGroups(
 			return p.acquireGraphAccessToken(ctx, clientID, tenantID, token, data)
 		}, p.graphTokenAcquisitionRetryInterval, p.graphTokenAcquisitionRetryTimeout)
 		if err != nil {
-			return nil, classifyGraphTokenAcquisitionError(err)
+			return info.GroupFetchResult{}, classifyGraphTokenAcquisitionError(err)
 		}
 
 		// Re-parse the newly acquired token.
@@ -312,12 +327,12 @@ func (p *Provider) GetGroups(
 	// them for group lookup, not user identity; Microsoft Graph validates the
 	// bearer token when the request reaches the API.
 	if parseErr != nil {
-		return nil, fmt.Errorf("failed to parse access token: %w", parseErr)
+		return info.GroupFetchResult{}, fmt.Errorf("failed to parse access token: %w", parseErr)
 	}
 
 	msgraphHost := resolveMSGraphHost(providerMetadata)
 
-	return p.fetchUserGroups(accessToken, msgraphHost)
+	return p.fetchUserGroups(ctx, accessToken, msgraphHost)
 }
 
 func (p *Provider) acquireGraphAccessToken(
@@ -330,7 +345,7 @@ func (p *Provider) acquireGraphAccessToken(
 	if p.graphAccessTokenAcquirerForTests != nil {
 		return p.graphAccessTokenAcquirerForTests(ctx, clientID, tenantID, token, data)
 	}
-	return himmelblau.AcquireAccessTokenForGraphAPI(ctx, clientID, tenantID, token, data)
+	return acquireAccessTokenForGraphAPI(ctx, clientID, tenantID, token, data, []string{graphGroupMemberReadAllScope})
 }
 
 // acquireGraphAccessTokenWithRetry retries AADSTS50155 until the retry timeout
@@ -469,30 +484,27 @@ func newGraphServiceClient(token *jwt.Token, msgraphHost string) (*msgraphsdk.Gr
 // fetchUserGroupsByClientCredentials acquires an application-level Graph API token
 // via client credentials and fetches groups for the given user OID. It is used
 // when the delegated token lacks GroupMember.Read.All (e.g., native Entra MFA flow).
-func (p *Provider) fetchUserGroupsByClientCredentials(ctx context.Context, clientID, issuerURL, userOID, msgraphHost string) ([]info.Group, error) {
+func (p *Provider) fetchUserGroupsByClientCredentials(ctx context.Context, clientID, issuerURL, userOID, msgraphHost string) (info.GroupFetchResult, error) {
 	log.Debugf(ctx, "Getting user groups via client credentials for OID %s", userOID)
 
 	appTokenStr, err := acquireClientCredentialsToken(ctx, issuerURL, clientID, p.graphClientSecret, msgraphHost)
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire client credentials token for Graph API: %w", err)
+		return info.GroupFetchResult{}, fmt.Errorf("failed to acquire client credentials token for Graph API: %w", err)
 	}
 
 	appToken, _, err := new(jwt.Parser).ParseUnverified(appTokenStr, jwt.MapClaims{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse client credentials token: %w", err)
+		return info.GroupFetchResult{}, fmt.Errorf("failed to parse client credentials token: %w", err)
 	}
 
 	client, err := newGraphServiceClient(appToken, msgraphHost)
 	if err != nil {
-		return nil, err
+		return info.GroupFetchResult{}, err
 	}
 
-	graphGroups, err := getSecurityGroupsByUserID(client, userOID)
-	if err != nil {
-		return nil, err
-	}
-
-	return processSecurityGroups(graphGroups)
+	return fetchAndProcessSecurityGroups(p.unixGIDAttribute, func(fields []string) ([]msgraphmodels.Groupable, error) {
+		return getSecurityGroupsByUserIDWithSelect(ctx, client, userOID, fields)
+	})
 }
 
 // getOIDFromToken extracts the object ID (oid claim) from a parsed JWT token.
@@ -600,8 +612,8 @@ func graphDefaultScope(msgraphHost string) (string, error) {
 	return (&url.URL{Scheme: graphURL.Scheme, Host: graphURL.Host, Path: ".default"}).String(), nil
 }
 
-// fetchUserGroups access the Microsoft Graph API to get the groups the user is a member of.
-func (p *Provider) fetchUserGroups(token *jwt.Token, msgraphHost string) ([]info.Group, error) {
+// fetchUserGroups accesses the Microsoft Graph API to get the groups the user is a member of.
+func (p *Provider) fetchUserGroups(ctx context.Context, token *jwt.Token, msgraphHost string) (info.GroupFetchResult, error) {
 	log.Debug(context.Background(), "Getting user groups from Microsoft Graph API")
 
 	var err error
@@ -610,36 +622,107 @@ func (p *Provider) fetchUserGroups(token *jwt.Token, msgraphHost string) ([]info
 	if scopes == nil {
 		scopes, err = p.getTokenScopes(token)
 		if err != nil {
-			return nil, err
+			return info.GroupFetchResult{}, err
 		}
 	}
 
 	// Check if the token has the GroupMember.Read.All scope
-	if !slices.Contains(scopes, "GroupMember.Read.All") {
+	if !slices.Contains(scopes, graphGroupMemberReadAllScope) {
 		msg := "Error: the Microsoft Entra ID app is missing the GroupMember.Read.All permission"
-		return nil, &providerErrors.ForDisplayError{Message: msg, PolicyDenial: true}
+		return info.GroupFetchResult{}, &providerErrors.ForDisplayError{Message: msg, PolicyDenial: true}
 	}
 
 	client, err := newGraphServiceClient(token, msgraphHost)
 	if err != nil {
-		return nil, err
+		return info.GroupFetchResult{}, err
 	}
 
-	// Get the groups (only the groups, not directory roles or administrative units, because that would require
-	// additional permissions) which the user is a member of.
-	graphGroups, err := getSecurityGroups(client)
+	return fetchAndProcessSecurityGroups(p.unixGIDAttribute, func(fields []string) ([]msgraphmodels.Groupable, error) {
+		return getSecurityGroupsWithSelect(ctx, client, fields)
+	})
+}
+
+func fetchAndProcessSecurityGroups(
+	unixGIDAttribute string,
+	fetch func(fields []string) ([]msgraphmodels.Groupable, error),
+) (info.GroupFetchResult, error) {
+	var fields []string
+	if unixGIDAttribute != "" {
+		fields = groupSelectFields(unixGIDAttribute)
+	}
+
+	graphGroups, err := fetch(fields)
+	if err != nil && unixGIDAttribute != "" && isHTTPBadRequest(err) {
+		gidAttributeErr := fmt.Errorf("could not read Unix GID attribute %q: %w", unixGIDAttribute, err)
+		graphGroups, err = fetch(nil)
+		if err != nil {
+			return info.GroupFetchResult{}, errors.Join(gidAttributeErr, err)
+		}
+
+		// Keep distinct groups with the same name until the cached GIDs are restored,
+		// so that enrichment can apply the same ambiguity rules as a successful lookup.
+		groups, processErr := processSecurityGroupsForUnixAttributeEnrichment(graphGroups, "")
+		if processErr != nil {
+			return info.GroupFetchResult{}, errors.Join(gidAttributeErr, processErr)
+		}
+		return info.GroupFetchResult{Groups: groups, GIDAttributeError: gidAttributeErr}, nil
+	}
+	if err != nil {
+		return info.GroupFetchResult{}, err
+	}
+
+	var groups []info.Group
+	if unixGIDAttribute == "" {
+		groups, err = processSecurityGroups(graphGroups)
+	} else {
+		groups, err = processSecurityGroupsForUnixAttributeEnrichment(graphGroups, unixGIDAttribute)
+		if err == nil {
+			groups = normalizeGroupGIDs(groups)
+		}
+	}
+	if err != nil {
+		return info.GroupFetchResult{}, err
+	}
+	return info.GroupFetchResult{Groups: groups}, nil
+}
+
+// isHTTPBadRequest reports whether err is a Microsoft Graph error response with
+// status 400. Graph returns 400 for an unknown property in $select.
+func isHTTPBadRequest(err error) bool {
+	var odataErr *odataerrors.ODataError
+	if errors.As(err, &odataErr) {
+		return odataErr.GetStatusCode() == http.StatusBadRequest
+	}
+	var responseErr *azcore.ResponseError
+	if errors.As(err, &responseErr) {
+		return responseErr.StatusCode == http.StatusBadRequest
+	}
+	return false
+}
+
+// processSecurityGroups converts Graph API groups into the internal
+// representation, deduplicating and normalising names.
+func processSecurityGroups(graphGroups []msgraphmodels.Groupable) ([]info.Group, error) {
+	groups, err := processSecurityGroupsForUnixAttributeEnrichment(graphGroups, "")
 	if err != nil {
 		return nil, err
 	}
-
-	return processSecurityGroups(graphGroups)
+	return deduplicateSecurityGroups(groups), nil
 }
 
-// processSecurityGroups converts a slice of Graph API group objects into the
-// internal info.Group representation, deduplicating and normalising names.
-func processSecurityGroups(graphGroups []msgraphmodels.Groupable) ([]info.Group, error) {
+// processSecurityGroupsWithGID is used by tests to process Graph groups and their Unix GIDs.
+func processSecurityGroupsWithGID(graphGroups []msgraphmodels.Groupable, gidAttribute string) ([]info.Group, error) {
+	groups, err := processSecurityGroupsForUnixAttributeEnrichment(graphGroups, gidAttribute)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeGroupGIDs(groups), nil
+}
+
+// processSecurityGroupsForUnixAttributeEnrichment normalises Graph groups and
+// parses the configured Unix GID attribute into each remote group.
+func processSecurityGroupsForUnixAttributeEnrichment(graphGroups []msgraphmodels.Groupable, gidAttribute string) ([]info.Group, error) {
 	var groups []info.Group
-	var msGroupNames []string
 	for _, msGroup := range graphGroups {
 		var group info.Group
 
@@ -657,15 +740,9 @@ func processSecurityGroups(graphGroups []msgraphmodels.Groupable) ([]info.Group,
 		}
 		msGroupName := *msGroupNamePtr
 
-		// Check if there is a name conflict with another group returned by the Graph API. It's not clear in which case
-		// the Graph API returns multiple groups with the same name (or the same group twice), but we've seen it happen
-		// in https://github.com/canonical/authd/issues/789.
-		if checkGroupIsDuplicate(msGroupName, msGroupNames) {
-			continue
-		}
-
 		// Microsoft groups are case-insensitive, see https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules
-		group.Name = strings.ToLower(msGroupName)
+		normalizedName := strings.ToLower(msGroupName)
+		group.Name = normalizedName
 
 		isLocalGroup := strings.HasPrefix(group.Name, localGroupPrefix)
 		if isLocalGroup {
@@ -678,34 +755,119 @@ func processSecurityGroups(graphGroups []msgraphmodels.Groupable) ([]info.Group,
 			group.UGID = id
 		}
 
+		if !isLocalGroup && gidAttribute != "" {
+			gid, err := parseConfiguredUnixID(msGroup.GetAdditionalData(), gidAttribute, fmt.Sprintf("group %q", group.Name), false)
+			if err != nil {
+				log.Warningf(context.Background(), "Could not parse Unix GID attribute %q for group %q: %v", gidAttribute, group.Name, err)
+			} else {
+				group.GID = gid
+			}
+		}
 		groups = append(groups, group)
-		msGroupNames = append(msGroupNames, msGroupName)
 	}
 
 	return groups, nil
 }
 
-func checkGroupIsDuplicate(groupName string, groupNames []string) bool {
-	for _, name := range groupNames {
-		// We don't want to treat local groups without the prefix as duplicates of non-local groups
-		// (e.g. "linux-sudo" and "sudo"), so we compare the names as returned by the Graph API - except that we
-		// ignore the case, because we use the group names in lowercase.
-		if !strings.EqualFold(name, groupName) {
-			// Not a duplicate
+// normalizeGroupGIDs omits conflicting GIDs on the full group list before
+// deduplicating names, so a group hidden by a name collision cannot hide a GID
+// conflict.
+func normalizeGroupGIDs(groups []info.Group) []info.Group {
+	return deduplicateSecurityGroups(omitConflictingGIDs(groups))
+}
+
+// keepCachedGIDs sets the GID of each group that has none to the cached GID of
+// the group with the same UGID.
+func keepCachedGIDs(groups, cached []info.Group) {
+	// The first cached GID of a UGID wins.
+	cachedGIDs := make(map[string]uint32, len(cached))
+	for _, c := range cached {
+		if c.UGID == "" || c.GID == nil {
 			continue
 		}
-
-		// To make debugging easier, check if the groups differ in case, and mention that in the log message.
-		if name == groupName {
-			log.Warningf(context.Background(), "The Microsoft Graph API returned the group %q multiple times, ignoring the duplicate", name)
-		} else {
-			log.Warningf(context.Background(), "The Microsoft Graph API returned the group %[1]q multiple times, but with different case (%[2]q and %[1]q), ignoring the duplicate", groupName, name)
+		if _, ok := cachedGIDs[c.UGID]; !ok {
+			cachedGIDs[c.UGID] = *c.GID
 		}
-
-		return true
 	}
 
-	return false
+	for i := range groups {
+		if groups[i].UGID == "" || groups[i].GID != nil {
+			continue
+		}
+		if gid, ok := cachedGIDs[groups[i].UGID]; ok {
+			groups[i].GID = &gid
+		}
+	}
+}
+
+// omitConflictingGIDs removes the GID of every remote group that shares it with
+// a different remote group. Two entries with the same UGID are not a conflict.
+// The administrator must give each group its own GID.
+func omitConflictingGIDs(groups []info.Group) []info.Group {
+	groupsByGID := make(map[uint32][]int)
+	for i, group := range groups {
+		if group.UGID == "" || group.GID == nil {
+			continue
+		}
+		groupsByGID[*group.GID] = append(groupsByGID[*group.GID], i)
+	}
+
+	for gid, indexes := range groupsByGID {
+		distinctUGIDs := make(map[string]struct{}, len(indexes))
+		for _, i := range indexes {
+			distinctUGIDs[groups[i].UGID] = struct{}{}
+		}
+		if len(distinctUGIDs) < 2 {
+			continue
+		}
+		var names []string
+		for _, i := range indexes {
+			names = append(names, fmt.Sprintf("%q (%s)", groups[i].Name, groups[i].UGID))
+		}
+		log.Warningf(context.Background(), "GID %d is assigned to multiple groups: %s; omitting the GID. Give each group its own GID", gid, strings.Join(names, ", "))
+		for _, i := range indexes {
+			groups[i].GID = nil
+		}
+	}
+	return groups
+}
+
+func deduplicateSecurityGroups(groups []info.Group) []info.Group {
+	deduplicated := make([]info.Group, 0, len(groups))
+	groupIndexes := make(map[string]int)
+	for _, group := range groups {
+		duplicateKey := "remote:" + group.Name
+		if group.UGID == "" {
+			duplicateKey = "local:" + group.Name
+		}
+		if previousIndex, ok := groupIndexes[duplicateKey]; ok {
+			previous := &deduplicated[previousIndex]
+			if group.UGID != "" && previous.UGID != group.UGID {
+				log.Warningf(context.Background(), "Distinct Microsoft Graph groups %q and %q use the name %q; omitting the GID. Rename one of the groups", previous.UGID, group.UGID, group.Name)
+				previous.GID = nil
+			} else if group.UGID != "" && previous.GID != nil && group.GID != nil && *previous.GID != *group.GID {
+				log.Warningf(context.Background(), "The Microsoft Graph API returned duplicate group name %q with conflicting GIDs %d and %d; omitting the GID", group.Name, *previous.GID, *group.GID)
+				previous.GID = nil
+			} else if group.UGID != "" && (previous.GID == nil) != (group.GID == nil) {
+				log.Warningf(context.Background(), "The Microsoft Graph API returned duplicate group name %q with inconsistent Unix GID data; omitting the GID", group.Name)
+				previous.GID = nil
+			} else {
+				log.Warningf(context.Background(), "The Microsoft Graph API returned the group %q multiple times, ignoring the duplicate", group.Name)
+			}
+			continue
+		}
+		deduplicated = append(deduplicated, group)
+		groupIndexes[duplicateKey] = len(deduplicated) - 1
+	}
+	return deduplicated
+}
+
+func groupSelectFields(gidAttribute string) []string {
+	fields := []string{"id", "displayName", "securityEnabled", "groupTypes"}
+	if gidAttribute != "" {
+		fields = append(fields, gidAttribute)
+	}
+	return fields
 }
 
 func removeNonSecurityGroups(groups []msgraphmodels.Groupable) []msgraphmodels.Groupable {
@@ -766,16 +928,21 @@ func collectSecurityGroups(logContext string, getPage func(nextLink string) ([]m
 	return groups, nil
 }
 
-func getSecurityGroups(client *msgraphsdk.GraphServiceClient) ([]msgraphmodels.Groupable, error) {
+func getSecurityGroupsWithSelect(ctx context.Context, client *msgraphsdk.GraphServiceClient, selectFields []string) ([]msgraphmodels.Groupable, error) {
 	requestBuilder := client.Me().TransitiveMemberOf().GraphGroup()
 	return collectSecurityGroups("", func(nextLink string) ([]msgraphmodels.Groupable, *string, error) {
 		rb := requestBuilder
+		var requestConfiguration *msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetRequestConfiguration
 		if nextLink != "" {
 			rb = requestBuilder.WithUrl(nextLink)
+		} else if len(selectFields) > 0 {
+			requestConfiguration = &msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetRequestConfiguration{
+				QueryParameters: &msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetQueryParameters{Select: selectFields},
+			}
 		}
-		result, err := rb.Get(context.Background(), nil)
+		result, err := rb.Get(ctx, requestConfiguration)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get user groups: %v", err)
+			return nil, nil, fmt.Errorf("failed to get user groups: %w", err)
 		}
 		if result == nil {
 			log.Debug(context.Background(), "Got nil response from Microsoft Graph API for user's groups, assuming that user is not a member of any group.")
@@ -785,19 +952,21 @@ func getSecurityGroups(client *msgraphsdk.GraphServiceClient) ([]msgraphmodels.G
 	})
 }
 
-// getSecurityGroupsByUserID fetches security groups for a specific user OID using
-// the application-permission endpoint /users/{id}/transitiveMemberOf/microsoft.graph.group.
-// This requires GroupMember.Read.All Application permission and an app-only token.
-func getSecurityGroupsByUserID(client *msgraphsdk.GraphServiceClient, userID string) ([]msgraphmodels.Groupable, error) {
+func getSecurityGroupsByUserIDWithSelect(ctx context.Context, client *msgraphsdk.GraphServiceClient, userID string, selectFields []string) ([]msgraphmodels.Groupable, error) {
 	requestBuilder := client.Users().ByUserId(userID).TransitiveMemberOf().GraphGroup()
 	return collectSecurityGroups(fmt.Sprintf(" for user %s", userID), func(nextLink string) ([]msgraphmodels.Groupable, *string, error) {
 		rb := requestBuilder
+		var requestConfiguration *msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetRequestConfiguration
 		if nextLink != "" {
 			rb = requestBuilder.WithUrl(nextLink)
+		} else if len(selectFields) > 0 {
+			requestConfiguration = &msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetRequestConfiguration{
+				QueryParameters: &msgraphusers.ItemTransitiveMemberOfGraphGroupRequestBuilderGetQueryParameters{Select: selectFields},
+			}
 		}
-		result, err := rb.Get(context.Background(), nil)
+		result, err := rb.Get(ctx, requestConfiguration)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get user groups by user ID: %v", err)
+			return nil, nil, fmt.Errorf("failed to get user groups by user ID: %w", err)
 		}
 		if result == nil {
 			log.Debug(context.Background(), "Got nil response from Microsoft Graph API for user's groups, assuming that user is not a member of any group.")
@@ -961,7 +1130,7 @@ func (p *Provider) MaybeRegisterDevice(
 	if len(jsonData) > 0 {
 		var data himmelblau.DeviceRegistrationData
 		if err := json.Unmarshal(jsonData, &data); err != nil {
-			log.Noticef(ctx, "Device registration JSON data: %s", string(jsonData))
+			log.Noticef(ctx, "Could not decode device registration data: %v", err)
 			return nil, nil, fmt.Errorf("failed to unmarshal device registration data: %v", err)
 		}
 		if data.IsValid() {
