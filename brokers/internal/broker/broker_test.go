@@ -82,10 +82,7 @@ type mockEntraAuthProvider struct {
 	registrationEnrollments       int
 	registrationExistingData      []byte
 	registrationExistingDataCalls [][]byte
-	unixUID                       uint32
-	unixGID                       uint32
-	unixEnrichmentCalls           int
-	unixAttributeConfig           info.UnixAttributeConfig
+	unixEnricher                  *fakeUnixAttributeEnricher
 }
 
 type mockUnixEnricherWithoutGroupFetcher struct {
@@ -235,14 +232,11 @@ func (p *mockEntraAuthProvider) MaybeRegisterDevice(_ context.Context, _ *oauth2
 	return mockDeviceRegistrationData, func() {}, nil
 }
 
-func (p *mockEntraAuthProvider) EnrichUserWithUnixAttributes(_ context.Context, user info.User, _ info.GroupFetchResult, _ string, _ string, _ *oauth2.Token, _ map[string]interface{}, _ []byte, config info.UnixAttributeConfig) (info.User, error) {
-	p.unixEnrichmentCalls++
-	p.unixAttributeConfig = config
-	uid := p.unixUID
-	gid := p.unixGID
-	user.UID = &uid
-	user.Groups = []info.Group{{Name: "enriched-remote-group", UGID: "enriched-group-id", GID: &gid}}
-	return user, nil
+func (p *mockEntraAuthProvider) EnrichUserWithUnixAttributes(ctx context.Context, user info.User, groups info.GroupFetchResult, clientID, issuerURL string, graphToken *oauth2.Token, metadata map[string]interface{}, registration []byte, config info.UnixAttributeConfig) (info.User, error) {
+	if p.unixEnricher == nil {
+		p.unixEnricher = &fakeUnixAttributeEnricher{}
+	}
+	return p.unixEnricher.enrich(ctx, user, groups, clientID, issuerURL, graphToken, metadata, registration, config)
 }
 
 // mockMFADeniedProvider simulates MFA push notification being denied by the user.

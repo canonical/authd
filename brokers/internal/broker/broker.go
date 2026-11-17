@@ -150,6 +150,16 @@ type isAuthenticatedCtx struct {
 
 var errProviderIDMismatch = errors.New("provider ID does not match the existing user")
 
+// cacheAuthInfo writes the token cache. Tests replace it to inject write errors.
+var cacheAuthInfoHook func(path string, authInfo *token.AuthCachedInfo) error
+
+func cacheAuthInfo(path string, authInfo *token.AuthCachedInfo) error {
+	if cacheAuthInfoHook != nil {
+		return cacheAuthInfoHook(path, authInfo)
+	}
+	return token.CacheAuthInfo(path, authInfo)
+}
+
 func (s *session) verifyProviderID(providerID string) error {
 	if providerID == "" {
 		return nil
@@ -1539,15 +1549,26 @@ func (b *Broker) deviceAuth(ctx context.Context, session *session) (string, isAu
 		return access, data
 	}
 
+	// Switch to the provider ID-keyed cache directory before loading the cache,
+	// so a renamed user finds the existing record and does not write a new one.
+	if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
+		if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
+			log.Error(context.Background(), err.Error())
+			return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+		}
+	}
+
 	// Load existing device registration data if there is any, to avoid
-	// re-registering the device. Also carry over the cached groups and the
-	// registration time: the cache is written before the group lookup and must
-	// not lose them.
+	// re-registering the device. Also carry over the cached groups, the
+	// registration data and the registration time.
 	var deviceRegistrationData []byte
-	oldAuthInfo, err := session.loadAuthInfo(session.tokenPath)
+	oldAuthInfo, err := b.loadCachedAuthInfo(session, session.tokenPath)
 	if err == nil {
 		deviceRegistrationData = oldAuthInfo.DeviceRegistrationData
 		authInfo.UserInfo.Groups = slices.Clone(oldAuthInfo.UserInfo.Groups)
+		if b.cfg.registerDevice {
+			authInfo.DeviceRegistrationData = oldAuthInfo.DeviceRegistrationData
+		}
 		authInfo.DeviceRegistrationDataObtainedAt = oldAuthInfo.DeviceRegistrationDataObtainedAt
 	} else if errors.Is(err, errProviderIDMismatch) {
 		log.Error(context.Background(), err.Error())
@@ -1556,14 +1577,8 @@ func (b *Broker) deviceAuth(ctx context.Context, session *session) (string, isAu
 		log.Errorf(context.Background(), "Could not load cached auth info: %v", err)
 		return AuthDenied, unexpectedErrMsg("could not load stored token")
 	}
-	if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
-		if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
-			log.Error(context.Background(), err.Error())
-			return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
-		}
-	}
 
-	cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, t, deviceRegistrationData)
+	cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, t, deviceRegistrationData, oldAuthInfo)
 	defer cleanup()
 	if access != "" {
 		return access, data
@@ -1571,10 +1586,7 @@ func (b *Broker) deviceAuth(ctx context.Context, session *session) (string, isAu
 
 	// We can only fetch the groups after registering the device, because the token acquired for device registration
 	// cannot be used with the Microsoft Graph API and a new token must be acquired for the Graph API.
-	groups, err := b.getGroups(ctx, session, authInfo)
-	// A device-code login never falls back to cached groups: a failed lookup
-	// denies the login.
-	if access, data := b.handleGroupFetch(ctx, session, authInfo, nil, groups, err); access != "" {
+	if access, data := b.refreshGroupsAndHandle(ctx, session, authInfo, oldAuthInfo, nil, false); access != "" {
 		return access, data
 	}
 
@@ -1597,7 +1609,7 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		return AuthRetry, errorMessage{Message: "Incorrect password, please try again."}
 	}
 
-	authInfo, err := session.loadAuthInfo(session.tokenPath)
+	authInfo, err := b.loadCachedAuthInfo(session, session.tokenPath)
 	if err != nil {
 		log.Error(context.Background(), err.Error())
 		if errors.Is(err, errProviderIDMismatch) {
@@ -1615,6 +1627,8 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
 	}
+	oldAuthInfo := authInfo
+	var transientToken *oauth2.Token
 
 	// Refresh the token on every online login (even if it has not expired) to
 	// re-verify the account with the provider. This refresh is also the live
@@ -1623,7 +1637,6 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 	// via the provider; all other tokens use the OIDC app refresh. Both paths feed
 	// the same error classification below.
 	if b.cfg.forceAccessCheckWithProvider || !session.isOffline {
-		oldAuthInfo := authInfo
 		// Both refresh paths use the cached refresh token; without one we can't
 		// perform the liveness check, so require re-authentication.
 		if authInfo.Token.RefreshToken == "" {
@@ -1633,7 +1646,7 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		}
 		log.Debugf(context.Background(), "Starting token refresh for user %q", session.username)
 		if authInfo.ObtainedViaEntraAuth {
-			authInfo, err = b.refreshEntraToken(ctx, session, authInfo)
+			authInfo, transientToken, err = b.refreshEntraToken(ctx, session, authInfo)
 		} else {
 			authInfo, err = b.refreshToken(ctx, session, authInfo)
 		}
@@ -1659,7 +1672,7 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 
 				// Store the information that the user is disabled, so that we can deny login on subsequent offline attempts.
 				oldAuthInfo.UserIsDisabled = true
-				if err = token.CacheAuthInfo(session.tokenPath, oldAuthInfo); err != nil {
+				if err = cacheAuthInfo(session.tokenPath, oldAuthInfo); err != nil {
 					log.Errorf(context.Background(), "Failed to store token: %s", err)
 					return AuthDenied, unexpectedErrMsg("failed to store token")
 				}
@@ -1700,21 +1713,38 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 	// Skipped when offline: registration requires a live provider connection.
 	if !session.isOffline {
 		if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
+			previousTokenPath := session.tokenPath
 			if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
 				log.Error(context.Background(), err.Error())
 				return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
 			}
+			// The cache may have moved to the provider ID directory, which can hold
+			// newer data than the legacy cache loaded above. Reload it so that the
+			// fallback values and the final cache write do not use stale data.
+			if session.tokenPath != previousTokenPath {
+				reloaded, loadErr := b.loadCachedAuthInfo(session, session.tokenPath)
+				switch {
+				case loadErr == nil:
+					oldAuthInfo = reloaded
+				case errors.Is(loadErr, errProviderIDMismatch):
+					log.Error(context.Background(), loadErr.Error())
+					return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+				case errors.Is(loadErr, os.ErrNotExist):
+					oldAuthInfo = nil
+				default:
+					log.Errorf(context.Background(), "Could not load cached auth info: %v", loadErr)
+					return AuthDenied, unexpectedErrMsg("could not load stored token")
+				}
+			}
 		}
-		cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, authInfo.Token, authInfo.DeviceRegistrationData)
+		cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, authInfo.Token, authInfo.DeviceRegistrationData, oldAuthInfo)
 		defer cleanup()
 		if access != "" {
 			return access, data
 		}
 	}
 
-	// Try to refresh the groups
-	groups, err := b.getGroups(ctx, session, authInfo)
-	if access, data := b.handleGroupFetch(ctx, session, authInfo, authInfo, groups, err); access != "" {
+	if access, data := b.refreshGroupsAndHandle(ctx, session, authInfo, oldAuthInfo, transientToken, true); access != "" {
 		return access, data
 	}
 
@@ -1743,7 +1773,7 @@ func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword s
 	// A missing token is expected on a first login. Other load errors must not be
 	// treated as an empty cache, since it may contain credentials for another
 	// identity.
-	cachedAuthInfo, err := session.loadAuthInfo(session.tokenPath)
+	cachedAuthInfo, err := b.loadCachedAuthInfo(session, session.tokenPath)
 	if errors.Is(err, os.ErrNotExist) {
 		log.Debugf(context.Background(), "No cached auth info for user %q: %v", session.username, err)
 	} else if err != nil {
@@ -2482,6 +2512,31 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 	// refresh.
 	authInfo.ObtainedViaEntraAuth = true
 
+	previousTokenPath := session.tokenPath
+	if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
+		if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
+			log.Error(context.Background(), err.Error())
+			return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+		}
+	}
+	if session.tokenPath != previousTokenPath {
+		reloaded, loadErr := b.loadCachedAuthInfo(session, session.tokenPath)
+		switch {
+		case loadErr == nil:
+			oldAuthInfo = reloaded
+			rawIDToken = reloaded.RawIDToken
+			authInfo.RawIDToken = rawIDToken
+		case errors.Is(loadErr, errProviderIDMismatch):
+			log.Error(context.Background(), loadErr.Error())
+			return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+		case errors.Is(loadErr, os.ErrNotExist):
+			oldAuthInfo = nil
+		default:
+			log.Errorf(context.Background(), "Could not load cached auth info: %v", loadErr)
+			return AuthDenied, unexpectedErrMsg("could not load stored token")
+		}
+	}
+
 	// Carry over the cached groups and device registration data from a previous
 	// login. authInfo is built fresh from the MFA token, so without this the
 	// cache write before the group lookup would wipe them, and the subsequent
@@ -2498,16 +2553,10 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 	if oldAuthInfo != nil {
 		deviceRegistrationData = oldAuthInfo.DeviceRegistrationData
 	}
-	if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
-		if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
-			log.Error(context.Background(), err.Error())
-			return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
-		}
-	}
 	// A successful passwordless MFA flow can still yield a token that is valid
 	// for first-time device registration, so do not gate registration on an
 	// entered Entra password here.
-	cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, t, deviceRegistrationData)
+	cleanup, access, data := b.maybeRegisterDevice(ctx, session, authInfo, t, deviceRegistrationData, oldAuthInfo)
 	defer cleanup()
 	if access != "" {
 		// Keep the existing client-secret group-fetch fallback for passwordless
@@ -2526,11 +2575,7 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 		}
 	}
 
-	// Fetch groups. The MFA flow just authenticated with the provider, so a
-	// group-fetch failure is not a liveness signal: fall back to cached groups
-	// on a returning auth, and only deny first-time logins that have no cached groups.
-	groups, err := b.getGroups(ctx, session, authInfo)
-	if access, data := b.handleGroupFetch(ctx, session, authInfo, oldAuthInfo, groups, err); access != "" {
+	if access, data := b.refreshGroupsAndHandle(ctx, session, authInfo, oldAuthInfo, nil, true); access != "" {
 		return access, data
 	}
 
@@ -2758,7 +2803,7 @@ func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (s
 		// offline session when the cached token already carries a provider ID, so this only defers
 		// the migration for a legacy cache whose token predates the provider ID (it then migrates on
 		// the next online login).
-		return AuthGranted, userInfoMessage{UserInfo: authInfo.UserInfo}
+		return AuthGranted, userInfoMessage{UserInfo: userInfoForResponse(authInfo.UserInfo)}
 	}
 
 	// If we are authenticating a cached user without refreshing the token, we might not have the providerID cached yet.
@@ -2771,16 +2816,28 @@ func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (s
 		}
 	}
 
-	err := token.CacheAuthInfo(session.tokenPath, authInfo)
-	if err != nil && b.cfg.forceAccessCheckWithProvider {
-		log.Errorf(context.Background(), "Failed to store token: %s", err)
-		return AuthDenied, unexpectedErrMsg("failed to store token")
-	}
+	err := cacheAuthInfo(session.tokenPath, authInfo)
 	if err != nil {
+		if b.cfg.forceAccessCheckWithProvider {
+			log.Errorf(context.Background(), "Failed to store token: %s", err)
+			return AuthDenied, unexpectedErrMsg("failed to store token")
+		}
+		if b.cfg.unixUIDRequired || b.cfg.unixGIDRequired {
+			stored, loadErr := token.LoadAuthInfo(session.tokenPath)
+			if loadErr != nil {
+				log.Errorf(context.Background(), "Failed to store token: %s; could not verify stored required Unix IDs: %v", err, loadErr)
+				return AuthDenied, unexpectedErrMsg("failed to store token")
+			}
+			b.dropStaleUnixIDs(stored)
+			if !requiredUnixIDsStored(b.cfg.userConfig, stored, authInfo) {
+				log.Errorf(context.Background(), "Failed to store token: %s; stored required Unix IDs are missing or differ", err)
+				return AuthDenied, unexpectedErrMsg("failed to store token")
+			}
+		}
 		log.Errorf(context.Background(), "Failed to store token: %s. Continuing with login since provider access check is not forced.", err)
 	}
 
-	return AuthGranted, userInfoMessage{UserInfo: authInfo.UserInfo}
+	return AuthGranted, userInfoMessage{UserInfo: userInfoForResponse(authInfo.UserInfo)}
 }
 
 func (b *Broker) newPassword(session *session, secret string) (string, isAuthenticatedDataResponse) {
@@ -3032,7 +3089,7 @@ func (b *Broker) updateSession(sessionID string, session session) error {
 // device-auth refresh). Errors are returned unwrapped so the caller classifies them
 // with the same checks it uses for device-auth (IsUserDisabledError → AADSTS50057,
 // IsTokenExpiredError → AADSTS50173, isAADSTSGrantRevokedError, net.Error → offline).
-func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, error) {
+func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, *oauth2.Token, error) {
 	ep, ok := providers.ProviderAs[himmelblau.EntraAuthProvider](b.provider)
 	if !ok {
 		// The token was obtained via the entra_auth flow, so the provider that
@@ -3040,13 +3097,13 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 		// deployment is misconfigured: fail the login rather than skipping the
 		// liveness/revocation check, which would let a deleted/disabled user keep
 		// logging in with the cached token.
-		return nil, fmt.Errorf("provider does not implement EntraAuthProvider; cannot refresh entra_auth token for user %q", oldToken.UserInfo.Name)
+		return nil, nil, fmt.Errorf("provider does not implement EntraAuthProvider; cannot refresh entra_auth token for user %q", oldToken.UserInfo.Name)
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, maxRequestDuration)
 	defer cancel()
 	newTok, err := ep.RefreshEntraToken(refreshCtx, b.cfg.issuerURL, oldToken.Token.RefreshToken)
 	if err != nil {
-		return oldToken, err
+		return oldToken, nil, err
 	}
 	refreshed := *oldToken
 	tokenCopy := *oldToken.Token
@@ -3054,7 +3111,7 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 	refreshed.Token.RefreshToken = newTok.RefreshToken
 	oldToken = &refreshed
 	cacheRotatedToken := func(reason string) {
-		if cacheErr := token.CacheAuthInfo(session.tokenPath, oldToken); cacheErr != nil {
+		if cacheErr := cacheAuthInfo(session.tokenPath, oldToken); cacheErr != nil {
 			log.Errorf(context.Background(), "Failed to store rotated refresh token after %s: %s", reason, cacheErr)
 		}
 	}
@@ -3065,18 +3122,18 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 	userInfo, err := b.extractEntraUserInfo(newTok)
 	if err != nil {
 		cacheRotatedToken("user info extraction failure")
-		return oldToken, fmt.Errorf("could not refresh user info from the refreshed Entra token: %w", err)
+		return oldToken, nil, fmt.Errorf("could not refresh user info from the refreshed Entra token: %w", err)
 	}
 	// getUserInfo (the device-auth refresh path) re-checks this on every refresh,
 	// not just on first login; do the same here so a refreshed Entra token can't
 	// silently swap the cached identity.
 	if err := session.verifyProviderID(userInfo.ProviderID); err != nil {
-		return oldToken, err
+		return oldToken, nil, err
 	}
 	// Prefer a stable-ID conflict so a rotated token for another account is not cached.
 	if err := b.provider.VerifyUsername(session.username, userInfo.Name); err != nil {
 		cacheRotatedToken("username verification failure")
-		return oldToken, fmt.Errorf("username verification failed: %w", err)
+		return oldToken, nil, fmt.Errorf("username verification failed: %w", err)
 	}
 	if userInfo.Gecos == "" {
 		userInfo.Gecos = oldToken.UserInfo.Gecos
@@ -3084,7 +3141,7 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 	userInfo.Groups = oldToken.UserInfo.Groups
 	oldToken.UserInfo = userInfo
 
-	return oldToken, nil
+	return oldToken, newTok, nil
 }
 
 // refreshToken refreshes the OAuth2 token and returns the updated AuthCachedInfo.
@@ -3107,7 +3164,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 	}
 	oldToken = &refreshed
 	cacheRotatedToken := func(reason string) {
-		if cacheErr := token.CacheAuthInfo(session.tokenPath, oldToken); cacheErr != nil {
+		if cacheErr := cacheAuthInfo(session.tokenPath, oldToken); cacheErr != nil {
 			log.Errorf(context.Background(), "Failed to store rotated refresh token after %s: %s", reason, cacheErr)
 		}
 	}
@@ -3240,7 +3297,7 @@ func (b *Broker) getUserInfo(ctx context.Context, session *session, token *oauth
 // releases. cleanup is always non-nil (a no-op when nothing was registered), so the
 // caller can defer it unconditionally. When access is non-empty the caller must
 // return (access, data); an empty access means "proceed".
-func (b *Broker) maybeRegisterDevice(ctx context.Context, session *session, authInfo *token.AuthCachedInfo, regToken *oauth2.Token, existingData []byte) (cleanup func(), access string, data isAuthenticatedDataResponse) {
+func (b *Broker) maybeRegisterDevice(ctx context.Context, session *session, authInfo *token.AuthCachedInfo, regToken *oauth2.Token, existingData []byte, oldAuthInfo *token.AuthCachedInfo) (cleanup func(), access string, data isAuthenticatedDataResponse) {
 	cleanup = func() {}
 
 	dr, ok := providers.ProviderAs[providers.DeviceRegisterer](b.provider)
@@ -3283,9 +3340,8 @@ func (b *Broker) maybeRegisterDevice(ctx context.Context, session *session, auth
 		authInfo.DeviceRegistrationDataObtainedAt = time.Now().Unix()
 	}
 
-	// Store the auth info before group lookup, so fresh registration data is not
-	// lost if the login fails after this point.
-	if err := token.CacheAuthInfo(session.tokenPath, authInfo); err != nil {
+	// Store the auth info, so that the device registration data is not lost if the login fails after this point.
+	if err := b.cacheCredentialsWithPreviousUserInfo(session, authInfo, oldAuthInfo); err != nil {
 		log.Errorf(context.Background(), "Failed to store token: %s", err)
 		return cleanup, AuthDenied, unexpectedErrMsg("failed to store token")
 	}
@@ -3296,28 +3352,176 @@ func (b *Broker) maybeRegisterDevice(ctx context.Context, session *session, auth
 	return cleanup, "", nil
 }
 
-func (b *Broker) getGroups(ctx context.Context, session *session, t *token.AuthCachedInfo) ([]info.Group, error) {
+func (b *Broker) unixAttributeEnrichmentEnabled() bool {
+	return b.cfg.unixUIDAttribute != "" || b.cfg.unixGIDAttribute != ""
+}
+
+// lookupUserInfo fetches groups and enriches the baseline user with Unix IDs.
+// It does not write to disk or mutate authInfo.
+func (b *Broker) lookupUserInfo(ctx context.Context, session *session, authInfo *token.AuthCachedInfo, baseline info.User, transientToken *oauth2.Token) (info.User, error) {
+	groups, err := b.getGroups(ctx, session, authInfo)
+	if err != nil {
+		return baseline, err
+	}
+	enricher, ok := providers.ProviderAs[info.UnixAttributeEnricher](b.provider)
+	if !ok {
+		return baseline, errors.New("provider does not support Unix attribute enrichment")
+	}
+	graphToken := authInfo.Token
+	if transientToken != nil {
+		// Use the refreshed Entra token so the provider can exchange it with the
+		// device-registration PRT, or fall back to its app-only Graph path when
+		// there is no registration data and the refreshed token lacks Graph scope.
+		graphToken = transientToken
+	}
+	config := info.UnixAttributeConfig{
+		UIDAttribute: b.cfg.unixUIDAttribute,
+		GIDAttribute: b.cfg.unixGIDAttribute,
+		UIDRequired:  b.cfg.unixUIDRequired,
+		GIDRequired:  b.cfg.unixGIDRequired,
+	}
+	return enricher.EnrichUserWithUnixAttributes(
+		ctx,
+		baseline,
+		groups,
+		b.cfg.clientID,
+		b.cfg.issuerURL,
+		graphToken,
+		authInfo.ProviderMetadata,
+		authInfo.DeviceRegistrationData,
+		config,
+	)
+}
+
+// dropStaleUnixIDs removes the cached Unix IDs that were read from attribute
+// names other than the configured ones, and clears the stale names. It reports
+// whether authInfo changed its IDs.
+func (b *Broker) dropStaleUnixIDs(authInfo *token.AuthCachedInfo) bool {
+	names := authInfo.UnixAttributeNames
+	uidStale := names == nil || names.UID != b.cfg.unixUIDAttribute
+	gidStale := names == nil || names.GID != b.cfg.unixGIDAttribute
+
+	changed := false
+	if uidStale && authInfo.UserInfo.UID != nil {
+		authInfo.UserInfo.UID = nil
+		changed = true
+	}
+	if gidStale {
+		for i := range authInfo.UserInfo.Groups {
+			if authInfo.UserInfo.Groups[i].GID != nil {
+				authInfo.UserInfo.Groups[i].GID = nil
+				changed = true
+			}
+		}
+	}
+	if names != nil {
+		if uidStale {
+			names.UID = ""
+		}
+		if gidStale {
+			names.GID = ""
+		}
+		if names.UID == "" && names.GID == "" {
+			authInfo.UnixAttributeNames = nil
+		}
+	}
+	return changed
+}
+
+// loadCachedAuthInfo loads the cached token for a login. Cached Unix IDs that
+// were read from other attribute names are dropped in memory only. The file is
+// not rewritten, because that would race with other writers of the cache. The
+// next normal write stores the cleaned data.
+func (b *Broker) loadCachedAuthInfo(session *session, path string) (*token.AuthCachedInfo, error) {
+	authInfo, err := token.LoadAuthInfo(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := session.verifyProviderID(authInfo.UserInfo.ProviderID); err != nil {
+		return nil, err
+	}
+	b.dropStaleUnixIDs(authInfo)
+	return authInfo, nil
+}
+
+// cacheCredentialsWithPreviousUserInfo stores fresh credentials while keeping
+// cached Unix IDs and names when enrichment is enabled and an old cache exists.
+func (b *Broker) cacheCredentialsWithPreviousUserInfo(session *session, authInfo, oldAuthInfo *token.AuthCachedInfo) error {
+	cached := *authInfo
+	if b.unixAttributeEnrichmentEnabled() && oldAuthInfo != nil {
+		cached.UserInfo.UID = oldAuthInfo.UserInfo.UID
+		cached.UserInfo.Groups = slices.Clone(oldAuthInfo.UserInfo.Groups)
+		cached.UnixAttributeNames = oldAuthInfo.UnixAttributeNames
+	}
+	return cacheAuthInfo(session.tokenPath, &cached)
+}
+
+// requiredUnixIDsStored reports whether the cache record still holds every
+// required Unix ID that authInfo is about to store.
+func requiredUnixIDsStored(cfg userConfig, stored, authInfo *token.AuthCachedInfo) bool {
+	if cfg.unixUIDRequired {
+		if authInfo.UserInfo.UID == nil {
+			return false
+		}
+		if stored.UserInfo.UID == nil || *stored.UserInfo.UID != *authInfo.UserInfo.UID {
+			return false
+		}
+	}
+	if cfg.unixGIDRequired {
+		storedGIDs := make(map[string]uint32, len(stored.UserInfo.Groups))
+		for _, group := range stored.UserInfo.Groups {
+			if group.UGID == "" || group.GID == nil {
+				continue
+			}
+			if _, ok := storedGIDs[group.UGID]; !ok {
+				storedGIDs[group.UGID] = *group.GID
+			}
+		}
+		for _, group := range authInfo.UserInfo.Groups {
+			if group.UGID == "" {
+				continue
+			}
+			if group.GID == nil {
+				return false
+			}
+			storedGID, ok := storedGIDs[group.UGID]
+			if !ok || storedGID != *group.GID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (b *Broker) persistDeniedSnapshot(ctx context.Context, session *session, authInfo *token.AuthCachedInfo) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := cacheAuthInfo(session.tokenPath, authInfo); err != nil {
+		log.Errorf(context.Background(), "Failed to store token: %s", err)
+	}
+}
+
+func (b *Broker) getGroups(ctx context.Context, session *session, t *token.AuthCachedInfo) (info.GroupFetchResult, error) {
 	if session.isOffline {
-		return nil, errors.New("session is in offline mode")
+		return info.GroupFetchResult{}, errors.New("session is in offline mode")
 	}
 
 	gf, ok := providers.ProviderAs[providers.GroupFetcher](b.provider)
 	if !ok {
-		return nil, nil
+		return info.GroupFetchResult{}, nil
 	}
 	// A cached token that carries device-registration data has a PRT that must be
 	// exchanged for a Graph-scoped token (strategy 2). Derive this from the
 	// presence of that data rather than tracking a separate persisted flag.
-	result, err := gf.GetGroups(ctx,
+	return gf.GetGroups(ctx,
 		b.cfg.clientID,
 		b.cfg.issuerURL,
 		t.Token,
 		t.ProviderMetadata,
 		t.DeviceRegistrationData,
 		len(t.DeviceRegistrationData) > 0,
-		"",
 	)
-	return result.Groups, err
 }
 
 // registrationIsStale reports whether err proves that the cached device
@@ -3352,7 +3556,7 @@ func (b *Broker) handleGroupFetch(ctx context.Context, session *session, authInf
 		authInfo.UserInfo.Groups = groups
 		authInfo.DeviceRegistrationDataObtainedAt = 0
 		if freshRegistration {
-			if cacheErr := token.CacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
+			if cacheErr := cacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
 				log.Errorf(context.Background(), "Failed to store token: %s", cacheErr)
 			}
 		}
@@ -3365,7 +3569,7 @@ func (b *Broker) handleGroupFetch(ctx context.Context, session *session, authInf
 		// Cache the disabled device state so that later offline logins are
 		// denied too.
 		authInfo.DeviceIsDisabled = true
-		if cacheErr := token.CacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
+		if cacheErr := cacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
 			log.Errorf(context.Background(), "Failed to store token: %s", cacheErr)
 			return AuthDenied, unexpectedErrMsg("failed to store token")
 		}
@@ -3385,7 +3589,7 @@ func (b *Broker) handleGroupFetch(ctx context.Context, session *session, authInf
 		log.Errorf(context.Background(), "Token acquisition failed: %s. Clearing stale device registration data and retrying authentication.", err)
 		authInfo.DeviceRegistrationData = nil
 		authInfo.DeviceRegistrationDataObtainedAt = 0
-		if cacheErr := token.CacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
+		if cacheErr := cacheAuthInfo(session.tokenPath, authInfo); cacheErr != nil {
 			log.Errorf(context.Background(), "Failed to store token: %s", cacheErr)
 			return AuthDenied, unexpectedErrMsg("failed to store token")
 		}
@@ -3406,13 +3610,134 @@ func (b *Broker) handleGroupFetch(ctx context.Context, session *session, authInf
 	// groups are available, and fresh registration data is kept so that a later
 	// attempt can use it once Entra has replicated it.
 	log.Warningf(context.Background(), "Could not get groups: %v. Using cached groups.", err)
-	authInfo.UserInfo.Groups = cachedInfo.UserInfo.Groups
+	authInfo.UserInfo.Groups = slices.Clone(cachedInfo.UserInfo.Groups)
 
 	return "", nil
 }
 
-// Checks if the provided error is of type ForDisplayError. If it is, it returns the error message. Else, it returns
-// the provided fallback message.
+func userInfoForResponse(userInfo info.User) info.User {
+	projected := userInfo
+	projected.UID = nil
+	projected.Groups = slices.Clone(userInfo.Groups)
+	for i := range projected.Groups {
+		projected.Groups[i].GID = nil
+	}
+	return projected
+}
+
+// refreshGroupsAndHandle fetches groups and Unix IDs and decides how a lookup
+// result or failure changes authInfo. It only updates UID, Groups and
+// UnixAttributeNames on authInfo and keeps the fresh profile from the token.
+func (b *Broker) refreshGroupsAndHandle(ctx context.Context, session *session, authInfo, oldAuthInfo *token.AuthCachedInfo, transientToken *oauth2.Token, allowCachedGroups bool) (string, isAuthenticatedDataResponse) {
+	if ctx.Err() != nil {
+		log.Noticef(context.Background(), "Authentication request cancelled for user %q", session.username)
+		return AuthCancelled, nil
+	}
+
+	cachedInfo := oldAuthInfo
+	if !allowCachedGroups {
+		cachedInfo = nil
+	}
+	enrichmentEnabled := b.unixAttributeEnrichmentEnabled()
+	forceCheck := b.cfg.forceAccessCheckWithProvider
+	required := b.cfg.unixUIDRequired || b.cfg.unixGIDRequired
+
+	if session.isOffline {
+		if enrichmentEnabled && oldAuthInfo != nil {
+			authInfo.UserInfo.UID = oldAuthInfo.UserInfo.UID
+			authInfo.UserInfo.Groups = slices.Clone(oldAuthInfo.UserInfo.Groups)
+			authInfo.UnixAttributeNames = oldAuthInfo.UnixAttributeNames
+		}
+		return "", nil
+	}
+
+	if !enrichmentEnabled {
+		groups, err := b.getGroups(ctx, session, authInfo)
+		if err == nil {
+			authInfo.UserInfo.Groups = groups.Groups
+		}
+		return b.handleGroupFetch(ctx, session, authInfo, cachedInfo, authInfo.UserInfo.Groups, err)
+	}
+
+	baseline := authInfo.UserInfo
+	baseline.Groups = slices.Clone(authInfo.UserInfo.Groups)
+	if oldAuthInfo != nil {
+		baseline.UID = oldAuthInfo.UserInfo.UID
+		baseline.Groups = slices.Clone(oldAuthInfo.UserInfo.Groups)
+		authInfo.UnixAttributeNames = oldAuthInfo.UnixAttributeNames
+	}
+
+	enriched, err := b.lookupUserInfo(ctx, session, authInfo, baseline, transientToken)
+
+	if ctx.Err() != nil {
+		log.Noticef(context.Background(), "Authentication request cancelled for user %q", session.username)
+		return AuthCancelled, nil
+	}
+	if err != nil && (errors.Is(err, providerErrors.ErrDeviceDisabled) || errors.Is(err, providerErrors.ErrInvalidRedirectURI) || registrationIsStale(authInfo, err)) {
+		// The lookup did not produce new Unix IDs, so keep the cached ones
+		// before handleGroupFetch caches the refreshed token.
+		authInfo.UserInfo.UID = baseline.UID
+		authInfo.UserInfo.Groups = slices.Clone(baseline.Groups)
+		return b.handleGroupFetch(ctx, session, authInfo, cachedInfo, authInfo.UserInfo.Groups, err)
+	}
+
+	isUnixAttributeError := errors.Is(err, info.ErrUnixAttributePartial) ||
+		errors.Is(err, info.ErrUnixAttributeRequired) ||
+		errors.Is(err, info.ErrUnixAttributeMissing)
+	if err != nil && !isUnixAttributeError {
+		if forceCheck && required {
+			log.Errorf(context.Background(), "Required Unix attribute enrichment failed: %v", err)
+			return AuthDenied, deniedUnixMessage(fmt.Errorf("%w: %w", info.ErrUnixAttributeRequired, err), unixUnavailableMessage)
+		}
+		if allowCachedGroups && oldAuthInfo != nil {
+			authInfo.UserInfo.UID = oldAuthInfo.UserInfo.UID
+			authInfo.UserInfo.Groups = slices.Clone(oldAuthInfo.UserInfo.Groups)
+			authInfo.UnixAttributeNames = oldAuthInfo.UnixAttributeNames
+		}
+		return b.handleGroupFetch(ctx, session, authInfo, cachedInfo, authInfo.UserInfo.Groups, err)
+	}
+
+	if err == nil {
+		authInfo.UserInfo.UID = enriched.UID
+		authInfo.UnixAttributeNames = &token.UnixAttributeNames{
+			UID: b.cfg.unixUIDAttribute,
+			GID: b.cfg.unixGIDAttribute,
+		}
+		return b.handleGroupFetch(ctx, session, authInfo, cachedInfo, enriched.Groups, nil)
+	}
+
+	authInfo.UserInfo.UID = enriched.UID
+	authInfo.UserInfo.Groups = slices.Clone(enriched.Groups)
+	authInfo.UnixAttributeNames = &token.UnixAttributeNames{
+		UID: b.cfg.unixUIDAttribute,
+		GID: b.cfg.unixGIDAttribute,
+	}
+	if errors.Is(err, info.ErrUnixAttributeMissing) {
+		log.Errorf(context.Background(), "Required Unix attribute enrichment failed: %v", err)
+		if oldAuthInfo != nil {
+			b.persistDeniedSnapshot(ctx, session, authInfo)
+		}
+		return AuthDenied, deniedUnixMessage(err, unixUnavailableMessage)
+	}
+	if errors.Is(err, info.ErrUnixAttributeRequired) && forceCheck {
+		log.Errorf(context.Background(), "Required Unix attribute enrichment failed: %v", err)
+		return AuthDenied, deniedUnixMessage(err, unixUnavailableMessage)
+	}
+	log.Warningf(ctx, "Using cached values for Unix attributes that could not be read: %v", err)
+	return "", nil
+}
+
+const (
+	unixUIDMissingMessage  = "Your account has no Unix UID in Microsoft Entra, but one is required. Contact your administrator."
+	unixGIDMissingMessage  = "One or more of your groups have no Unix GID in Microsoft Entra, but one is required. Contact your administrator."
+	unixUnavailableMessage = "Required Unix ID data is unavailable"
+)
+
+func deniedUnixMessage(err error, fallback string) errorMessage {
+	return permissionDeniedMessage(errorMessageForDisplay(err, fallback).Message)
+}
+
+// errorMessageForDisplay returns the error message to display to the user.
 func errorMessageForDisplay(err error, fallback string) errorMessage {
 	var forDisplayErr *providerErrors.ForDisplayError
 	if errors.As(err, &forDisplayErr) {
@@ -3420,6 +3745,12 @@ func errorMessageForDisplay(err error, fallback string) errorMessage {
 			return permissionDeniedMessage(forDisplayErr.Error())
 		}
 		return errorMessage{Message: forDisplayErr.Error()}
+	}
+	if errors.Is(err, info.ErrUnixUIDMissing) {
+		return permissionDeniedMessage(unixUIDMissingMessage)
+	}
+	if errors.Is(err, info.ErrUnixGIDMissing) {
+		return permissionDeniedMessage(unixGIDMissingMessage)
 	}
 	if errors.Is(err, errProviderIDMismatch) {
 		return errorMessage{Message: accountIdentityChangedMessage}

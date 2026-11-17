@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/canonical/authd/brokers/internal/providers/msentraid/himmelblau"
+	"github.com/canonical/authd/brokers/internal/token"
 )
 
 // IsFIDOMethod and IsPromptMethod expose the unexported MFA method classifiers for tests.
@@ -249,6 +250,15 @@ func (b *Broker) IsOffline(sessionID string) (bool, error) {
 	return session.isOffline, nil
 }
 
+func (b *Broker) SetOffline(sessionID string) error {
+	session, err := b.getSession(sessionID)
+	if err != nil {
+		return err
+	}
+	session.isOffline = true
+	return b.updateSession(sessionID, session)
+}
+
 func (b *Broker) SetAttemptsPerMode(sessionID, mode string, attempts int) error {
 	s, err := b.getSession(sessionID)
 	if err != nil {
@@ -301,3 +311,21 @@ func (b *Broker) HandleIsAuthenticated(ctx context.Context, sessionID string, au
 var RegistrationIsStale = registrationIsStale
 
 const DeviceRegistrationReplicationWindow = deviceRegistrationReplicationWindow
+
+// SetCacheAuthInfoHookForTests replaces the token cache writer for the duration
+// of a test. It returns a function that restores the previous hook.
+func SetCacheAuthInfoHookForTests(hook func(path string, authInfo *token.AuthCachedInfo) error) func() {
+	previous := cacheAuthInfoHook
+	cacheAuthInfoHook = hook
+	return func() { cacheAuthInfoHook = previous }
+}
+
+// UnixUIDMissingMessage and UnixGIDMissingMessage expose the required-ID denial
+// messages for tests.
+const (
+	UnixUIDMissingMessage = unixUIDMissingMessage
+	UnixGIDMissingMessage = unixGIDMissingMessage
+)
+
+// UnixUnavailableMessage exposes the fallback required-ID denial message.
+const UnixUnavailableMessage = unixUnavailableMessage
