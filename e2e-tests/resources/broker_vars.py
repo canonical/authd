@@ -31,6 +31,13 @@ _BROKER_CONFIGS = {
             r"([A-Za-z0-9]{9})(?=[ \t]*(?:\n|$))"
         ),
         "remote_group": "e2e-test-group",
+        # Entra Unix ID fixtures for entra_unix_uid_gid_provisioning.robot.
+        "unix_ids_expected_uid": "100321",
+        "unix_ids_expected_gid": "200321",
+        "unix_ids_group": "e2e-test-group-ext",
+        "unix_ids_expected_ugid": "f9bda1dc-db8e-4b66-8d05-080d6b0824bf",
+        "unix_ids_uid_short_attribute": "Linux_UID",
+        "unix_ids_gid_short_attribute": "Linux_GID",
     },
     "authd-google": {
         "BROKER_SNAP_NAME": "authd-google",

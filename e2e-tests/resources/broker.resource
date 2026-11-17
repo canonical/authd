@@ -9,6 +9,7 @@ Resource         kvm.resource
 Resource         resources/utils.resource
 Resource         resources/authd.resource
 Library          ./Browser.py    AS    Browser
+Library          ./Credentials.py    AS    Credentials
 Library          ./TOTP.py    AS    TOTP
 Library          ./EntraTAP.py    AS    EntraTAP
 Library          Hid.py    AS    Hid
@@ -211,6 +212,15 @@ Change Broker Configuration
     SSH.Execute    sed -i 's|^#*${config_key} =.*|${config_key} = ${config_value}|g' ${BROKER_CFG}
     Restart Broker
 
+Change Broker Configuration Values
+    [Documentation]    Change several broker configuration values and restart the broker once.
+    [Arguments]    @{settings}
+    FOR    ${setting}    IN    @{settings}
+        ${key}    ${value} =    Split String    ${setting}    =    1
+        SSH.Execute    sed -i 's|^#*${key} =.*|${key} = ${value}|g' ${BROKER_CFG}
+    END
+    Restart Broker
+
 # Pretty much the same as the function above, but since YARF does not have support for
 # shifted characters yet, we need to do some workarounds.
 
@@ -325,6 +335,8 @@ Select Broker Through GDM
 
 Enter Entra ID Password And MFA
     [Arguments]    ${success_keyword}    @{success_args}
+    # The success keyword must be a quick, non-blocking check. The TOTP loop
+    # calls it once a second.
     # With the device code flow disabled there is only one flow; the PAM module
     # auto-selects it and goes directly to the Entra ID password prompt.
     Match Text    Enter your Entra ID password    30    similarity=90
@@ -464,10 +476,13 @@ Check That Login Is Handled By PAM Unix
 
 Check If User Was Added Properly
     [Arguments]    ${username}    ${password}=${local_password}
+    ...    ${group_to_check}=${remote_group}    ${check_sudo}=${TRUE}
     Wait Until Keyword Succeeds    30s    1s    Check User Information    ${username}
     IF    '${BROKER_SNAP_NAME}' == 'authd-msentraid'
-        Wait Until Keyword Succeeds    120s    1s    Check User Groups    ${username}    ${remote_group}
-        Check That Remote User Can Run Sudo Commands    ${password}
+        Wait Until Keyword Succeeds    120s    1s    Check User Groups    ${username}    ${group_to_check}
+        IF    $check_sudo
+            Check That Remote User Can Run Sudo Commands    ${password}
+        END
     END
 
 Check User Groups

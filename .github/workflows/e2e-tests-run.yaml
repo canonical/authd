@@ -63,6 +63,18 @@ on:
         required: false
       E2E_MSENTRA_PASSWORD:
         required: false
+      E2E_MSENTRA_UNIX_IDS_USERNAME:
+        required: false
+      E2E_MSENTRA_UNIX_IDS_PASSWORD:
+        required: false
+      E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_NOBLE:
+        required: false
+      E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_RESOLUTE:
+        required: false
+      E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_STONKING:
+        required: false
+      E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_DEVEL:
+        required: false
       E2E_MSENTRA_PASSWORDLESS_USERNAME:
         required: false
       E2E_MSENTRA_PASSKEY_USERNAME:
@@ -291,6 +303,8 @@ jobs:
           BROKER: ${{ inputs.broker }}
           E2E_TESTS: ${{ inputs.e2e-tests }}
           E2E_TEST_CASES: ${{ inputs.e2e-test-cases }}
+          E2E_UNIX_IDS_USER: ${{ secrets.E2E_MSENTRA_UNIX_IDS_USERNAME }}
+          E2E_UNIX_IDS_PASSWORD: ${{ secrets.E2E_MSENTRA_UNIX_IDS_PASSWORD }}
           AUTHD_DEB: ${{ steps.download-authd-deb.outputs.deb }}
           APT_SOURCE: ${{ join(fromJSON(inputs.apt-sources), ',') }}
           AUTHD_APT_SOURCE: ${{ join(fromJSON(inputs.authd-apt-sources), ',') }}
@@ -312,6 +326,13 @@ jobs:
               resolute) export TOTP_SECRET="${{ secrets.E2E_MSENTRA_TOTP_SECRET_RESOLUTE }}" ;;
               stonking) export TOTP_SECRET="${{ secrets.E2E_MSENTRA_TOTP_SECRET_STONKING }}" ;;
               devel) export TOTP_SECRET="${{ secrets.E2E_MSENTRA_TOTP_SECRET_DEVEL }}" ;;
+              *) echo "Unsupported Entra E2E release: $RELEASE" >&2; exit 1 ;;
+            esac
+            case "$RELEASE" in
+              noble) export E2E_UNIX_IDS_TOTP_SECRET="${{ secrets.E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_NOBLE }}" ;;
+              resolute) export E2E_UNIX_IDS_TOTP_SECRET="${{ secrets.E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_RESOLUTE }}" ;;
+              stonking) export E2E_UNIX_IDS_TOTP_SECRET="${{ secrets.E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_STONKING }}" ;;
+              devel) export E2E_UNIX_IDS_TOTP_SECRET="${{ secrets.E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_DEVEL }}" ;;
               *) echo "Unsupported Entra E2E release: $RELEASE" >&2; exit 1 ;;
             esac
             export AUTHD_MSENTRAID_ISSUER_ID="${{ secrets.E2E_MSENTRA_ISSUER_ID }}"
@@ -395,9 +416,9 @@ jobs:
             sed -i 's|<div id="header"></div>|<div style="padding:8px;background:#333;"><a href=".." style="color:#aaa;font-family:sans-serif;font-size:14px;">← Back to parent directory</a></div><div id="header"></div>|' "$page"
           done
 
-          # We can't pass this as a secret because then it's masked in the logs
-          # and we can't pass it as an Action variable because those are not
-          # available in called reusable workflows.
+          # We can't pass this as a secret because then it's masked in the logs.
+          # We can't pass it as an environment-level Action variable because
+          # those are not available in called reusable workflows.
           R2_E2E_TEST_DOMAIN="authd-e2e-test-logs.adrian-dombeck.workers.dev"
           echo "log-url=https://${R2_E2E_TEST_DOMAIN}/${TARGET_DIR}/log.html" >> "$GITHUB_OUTPUT"
           echo "target-dir=${TARGET_DIR}" >> "$GITHUB_OUTPUT"
