@@ -215,7 +215,135 @@ git push origin main
 
 ## Bugfix release - deb
 
-TBD
+Prepare Debian bugfix releases from `origin/stable`.
+
+For an embargoed fix, review the release in `authd-private` and keep builds
+and test artifacts private. Send the archive backports in step 9 to the
+Ubuntu Security Team privately before disclosure. Push to public repositories
+and upload to the public PPAs only at the agreed disclosure time, together
+with the advisory.
+
+1. Create a `release-X.Y.Z` branch from `origin/stable` and cherry-pick the fix
+   commits. Resolve conflicts against `stable` without pulling unrelated changes
+   from `main`.
+2. Add a `debian/changelog` entry for `X.Y.Z` with distribution `UNRELEASED`:
+
+    ```shell
+    export DEBEMAIL="user@example.com"
+    dch -v X.Y.Z -D UNRELEASED "Describe the bug fix"
+    git commit -m "Add changelog entry for $(dpkg-parsechangelog -SVersion)" debian/changelog
+    ```
+
+3. Run the affected package tests and `scripts/golangci-lint run` locally.
+   Push the branch and open a PR against `stable` in the appropriate
+   repository. Use the changelog summary in the PR template.
+4. Choose the PPA series that will get version `X.Y.Z` without a series
+   suffix. If `debian/rules` on the release branch does not support it,
+   backport the needed packaging changes and include them in the PR.
+   Once the PR is approved, finalize the changelog and tag that commit:
+
+    ```shell
+    RELEASE=stonking  # Example: use the PPA series selected above.
+    VERSION=$(dpkg-parsechangelog -SVersion)
+    debchange -r "" --distribution "$RELEASE" &&
+        git commit -m "Upload $VERSION to $RELEASE" debian/changelog &&
+        gbp buildpackage --git-debian-branch="release-$VERSION" --git-tag-only --git-ignore-new --git-sign-tags
+    ```
+
+5. Build the current branch in a fresh scratch directory. Name the
+   clone `authd` so the exclusions in `debian/source/options` apply.
+
+    ```shell
+    (
+        set -e
+        BUILD_BRANCH=$(git branch --show-current)
+        PACKAGE_VERSION=$(dpkg-parsechangelog -SVersion)
+        BUILD_DIR=$(mktemp -d)
+        git clone --branch "$BUILD_BRANCH" . "$BUILD_DIR/authd"
+        cd "$BUILD_DIR/authd"
+        gbp buildpackage -S --git-debian-branch="$BUILD_BRANCH" --git-ignore-new -d
+        printf '%s\n' "$BUILD_DIR/authd_${PACKAGE_VERSION}_source.changes"
+    )
+    ```
+
+    The build prints the path to its `.changes` file on success. Upload that
+    file to `authd-candidate` once the fix is public:
+
+    ```shell
+    dput ppa:ubuntu-enterprise-desktop/authd-candidate /path/to/authd_X.Y.Z_source.changes
+    ```
+
+6. For each other supported Ubuntu series in the PPA, create
+   `release-X.Y.Z-ubuntuXX.YY` from `vX.Y.Z~1`. If the series has a packaging
+   branch such as `origin/noble`, branch from it instead and merge `vX.Y.Z~1`.
+   Keep the new `X.Y.Z` changelog entry above the series' existing history.
+   If the merge stops for conflicts, stage the resolved files and run
+   `git merge --continue` before updating the version below.
+
+    On that branch, set the series and version suffix. Build and upload from
+    this branch using step 5.
+
+    ```shell
+    VERSION=X.Y.Z  # Use the unsuffixed bugfix release version.
+    DIST=resolute
+    UBUNTU_VERSION=26.04
+    debchange --force-bad-version --newversion "${VERSION}~ubuntu${UBUNTU_VERSION}" --distribution "$DIST" "" &&
+        git commit -m "Upload $(dpkg-parsechangelog -SVersion) to $DIST" debian/changelog
+    ```
+
+7. Wait for the candidate packages to publish. On each target series, start
+   with the current stable PPA package in a VM. Upgrade to the candidate
+   without purging authd, check the installed version, and test login. Once
+   all upgrades pass, copy the packages to the stable PPA with "Rebuild the
+   copied sources".
+8. From the original checkout, push the finalized release branch and signed
+   tag:
+
+    ```shell
+    VERSION=X.Y.Z  # Use the unsuffixed bugfix release version.
+    git checkout "release-$VERSION" &&
+        gbp push --debian-branch="release-$VERSION" origin
+    ```
+
+    Merge the PR into `stable` with a merge commit so `stable` contains the
+    tagged commit. Push each `release-X.Y.Z-ubuntuXX.YY` branch. If the series
+    has a packaging branch such as `noble`, merge the variant into it and
+    push that branch too.
+
+    Fetch `stable` and merge it into `main`. The merge favors `main` for
+    conflicts and brings in changes that do not conflict. Review the merge
+    before pushing.
+
+    ```shell
+    git fetch origin stable &&
+        git checkout main &&
+        git pull --ff-only &&
+        git merge -X ours origin/stable
+    ```
+
+    ```shell
+    VERSION=X.Y.Z  # Use the unsuffixed bugfix release version.
+    git merge-base --is-ancestor "v$VERSION" origin/stable &&
+        git merge-base --is-ancestor "v$VERSION" main &&
+        git push origin main
+    ```
+
+9. Prepare updates for the series that ship authd in the Ubuntu archive:
+   - For the development series, check the current archive version and keep
+     any archive packaging changes. Use a newer version for the upload. For
+     example, bump `0.7.2ubuntu1` to `0.7.2ubuntu2` if the upstream version
+     stays the same. Set the changelog distribution to the development series.
+     Backport any needed `debian/rules` change, build the source package, and
+     [ask a sponsor to upload it](https://ubuntu.com/project/docs/contributors/uploading/find-a-sponsor/).
+   - For a security fix in a released series, start from the current archive
+     source package and backport the fix. Bump the archive version (for
+     example, from `0.6.1ubuntu0.2` to `0.6.1ubuntu0.3`) and build the fixed
+     source package. Send a `debdiff` of the original and fixed `.dsc` files
+     to the [Ubuntu Security Team](https://documentation.ubuntu.com/security-team/content/explanation/updating/),
+     who publish to the `-security` pocket.
+   - For a non-security fix on a released series, follow the
+     [Ubuntu SRU process](https://ubuntu.com/project/docs/SRU/stable-release-updates)
+     targeting `-proposed`.
 
 ## Stable release
 
@@ -808,7 +936,10 @@ Install the authd package from the candidate PPA and the snaps from the candidat
 
 ### Update the stable-docs branch
 
-After publishing a new release, the `stable-docs` branch should contain the same version of the documentation as the release branch, so we have to update it.
+Follow the reset below after a feature release from `main`. For a bugfix
+release from `stable`, cherry-pick any new documentation commits from the
+release branch into `stable-docs` instead. This keeps documentation backports
+that are already on `stable-docs`.
 
 1. Check out the `stable-docs` branch of the authd repo:
 
