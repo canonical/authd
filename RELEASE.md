@@ -215,7 +215,83 @@ git push origin main
 
 ## Bugfix release - deb
 
-TBD
+Prepare Debian bugfix and security releases from `origin/stable`. Keep embargoed
+security fixes in `authd-private` and publish them to the public repositories
+together with the advisory.
+
+1. Create a `release-X.Y.Z` branch from `origin/stable` and cherry-pick the fix
+   commits. Resolve conflicts against `stable` without pulling unrelated changes
+   from `main`.
+2. Add a `debian/changelog` entry for `X.Y.Z` with distribution `UNRELEASED`:
+
+    ```shell
+    export DEBEMAIL="user@example.com"
+    dch -v X.Y.Z -D UNRELEASED "Describe the bug fix"
+    git commit -m "Add changelog entry for $(dpkg-parsechangelog -SVersion)" debian/changelog
+    ```
+
+3. Run the affected package tests and `scripts/golangci-lint run` locally, then
+   push the branch and open a PR against `stable` using the changelog entry as
+   the PR description.
+4. Once the PR is approved, finalize the changelog to the target Ubuntu series
+   and create the signed git tag on that finalized commit (never tag an
+   `UNRELEASED` changelog):
+
+    ```shell
+    RELEASE=tenacious  # Replace with the target Ubuntu series
+    debchange -r "" --distribution "$RELEASE"
+    git commit -m "Upload $(dpkg-parsechangelog -SVersion) to $(dpkg-parsechangelog -SDistribution)" debian/changelog
+    gbp buildpackage --git-debian-branch="release-$(dpkg-parsechangelog -SVersion)" --git-tag-only --git-ignore-new --git-sign-tags
+    ```
+
+5. Build the source package in a clean clone named `authd` (so
+   `debian/source/options` excludes apply) and upload to `authd-candidate`:
+
+    ```shell
+    GIT_DIR=$PWD
+    rm -rf ~/tmp/authd
+    git clone "$GIT_DIR" ~/tmp/authd
+    (
+        cd ~/tmp/authd
+        git checkout "release-$(dpkg-parsechangelog -SVersion)"
+        gbp buildpackage -S --git-debian-branch="release-$(dpkg-parsechangelog -SVersion)" --git-ignore-new -d
+    )
+    dput ppa:ubuntu-enterprise-desktop/authd-candidate ~/tmp/"authd_$(dpkg-parsechangelog -SVersion)_source.changes"
+    ```
+
+6. For each still-supported Ubuntu release in the PPA, branch from `vX.Y.Z~1`
+   and build its `~ubuntuXX.YY` source package in `~/tmp/authd` (see steps 12 to
+   15 under [Finalize the release branch](#finalize-the-release-branch)). If a
+   release branch such as `origin/noble` carries packaging commits that `stable`
+   does not have, merge `vX.Y.Z~1` into that branch instead so those commits are
+   preserved.
+7. Wait for the `authd-candidate` builds to publish, test the upgrade in a VM,
+   and copy the packages to the `authd` stable PPA with "Rebuild the copied
+   sources".
+8. Merge `release-X.Y.Z` into `stable` (and any release-specific PPA branch into
+   its distribution branch), then merge `stable` into `main` keeping `main`'s
+   tree so the tag is reachable from `main`:
+
+    ```shell
+    git checkout main
+    git pull --ff-only
+    git merge -X ours origin/stable
+    git push origin main
+    ```
+
+9. Hand off to the Ubuntu archive:
+   - For the development series, set the changelog distribution to the active
+     development series (cherry-picking any `debian/rules` distribution update
+     if needed), build the source package, and ask a sponsor to upload it
+     ([Find a sponsor](https://ubuntu.com/project/docs/contributors/uploading/find-a-sponsor/)).
+   - For a security fix on a released series, generate a `debdiff` between the
+     archive `.dsc` and the fixed `.dsc` (backporting onto `X.Y.Zubuntu0.N` if
+     the archive series is on an older feature version) and send it to the
+     [Ubuntu Security Team](https://documentation.ubuntu.com/security-team/content/explanation/updating/),
+     who publish to the `-security` pocket.
+   - For a non-security fix on a released series, follow the
+     [Ubuntu SRU process](https://ubuntu.com/project/docs/SRU/stable-release-updates)
+     targeting `-proposed`.
 
 ## Stable release
 
@@ -273,7 +349,7 @@ TBD
 
     ```shell
     RUN=$(gh run list --workflow "debian.yaml" --branch "${RELEASE_BRANCH}" --limit=1 --json databaseId --jq '.[] | .databaseId')
-    [ -n "${RUN}" ] &&  watch -n 10 -x gh api /repos/ubuntu/authd/actions/runs/$RUN/artifacts \
+    [ -n "${RUN}" ] &&  watch -n 10 -x gh api /repos/canonical/authd/actions/runs/$RUN/artifacts \
       --jq '[.artifacts[] | select(.name | endswith("debian-source"))] | length'
     ```
 
@@ -589,7 +665,7 @@ git commit -m "Change $OLD_PRERELEASE_VERSION to $(dpkg-parsechangelog -SVersion
 5. Create a separate commit which updates the changelog to target the next Ubuntu release instead of UNRELEASED:
 
     ```shell
-    RELEASE=stonking  # Replace it with the actual release name
+    RELEASE=tenacious  # Replace it with the actual release name
     debchange -r "" --distribution "$RELEASE"
     git commit -m "Upload $(dpkg-parsechangelog -SVersion) to $(dpkg-parsechangelog -SDistribution)" debian/changelog
     ```
@@ -808,7 +884,7 @@ Install the authd package from the candidate PPA and the snaps from the candidat
 
 ### Update the stable-docs branch
 
-After publishing a new release, the `stable-docs` branch should contain the same version of the documentation as the release branch, so we have to update it.
+After publishing a new feature release from `main`, update `stable-docs` so it matches the released documentation. Skip this full reset for bugfix releases branched from `stable` when `stable-docs` already includes cherry-picked documentation commits ahead of `stable`; cherry-pick any documentation changes instead.
 
 1. Check out the `stable-docs` branch of the authd repo:
 
