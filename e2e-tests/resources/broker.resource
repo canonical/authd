@@ -48,8 +48,6 @@ Start Log In With Remote User Through CLI: QR Code
     Hid.Type String    ${username}
     Hid.Keys Combo    Return
 
-    Match Text    Select your provider:    15
-
 Select Provider
     Match Text    Select your provider:    15
     Match Text    2. ${PROVIDER_DISPLAY_NAME}
