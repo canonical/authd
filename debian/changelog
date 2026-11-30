@@ -1,8 +1,8 @@
-authd (0.7.2+git261130+1658+ad5270d4) stonking; urgency=medium
+authd (0.7.2+git261130+1661+78d02fff) stonking; urgency=medium
 
-  * Github build. Run id: 46339820063. Run number: 1658.
+  * Github build. Run id: 46535678564. Run number: 1661.
 
- -- dependabot <49699333+dependabot@users.noreply.github.com>  Mon, 30 Nov 2026 05:35:01 +0000
+ -- Marco <marco.trevisan@canonical.com>  Mon, 30 Nov 2026 23:21:23 +0000
 
 authd (0.7.2) stonking; urgency=medium
 
