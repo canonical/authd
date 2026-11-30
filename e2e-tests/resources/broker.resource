@@ -55,7 +55,6 @@ Select Provider
     Match Text    2. ${PROVIDER_DISPLAY_NAME}
 
     Hid.Type String    2
-    Builtin.Sleep    2
 
 Regenerate QR Code
     Match Text    Request new code    120
@@ -322,7 +321,6 @@ Select Broker Through GDM
     Match Text    Select the broker    120
     Move Pointer To ${PROVIDER_DISPLAY_NAME}
     Left Button Click
-    Builtin.Sleep    1
 
 Enter Entra ID Password And MFA
     [Arguments]    ${success_keyword}    @{success_args}
