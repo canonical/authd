@@ -55,8 +55,8 @@ scope, so the groups are resolved in one of two ways:
   **Entra authentication** flow: a `client_secret` must be configured in the
   `[oidc]` section. authd then uses the OIDC app's client credentials to obtain
   an application-level Graph token. This requires the app registration to hold
-  the `GroupMember.Read.All` **Application** permission with tenant admin
-  consent.
+  the `GroupMember.Read.All` and `User.Read.All` **Application** permissions with
+  tenant admin consent.
 
 If neither device registration nor a client secret is available while the
 **Entra authentication** flow is enabled, the broker fails to start because
