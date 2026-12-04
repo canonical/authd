@@ -352,7 +352,7 @@ func newBroker(cfg Config, apiVersion uint, p providers.Provider, args ...Option
 		if _, ok := providers.ProviderAs[himmelblau.EntraAuthProvider](opts.provider); ok {
 			err = errors.Join(err, fmt.Errorf(
 				"invalid configuration: the %[1]q flow is enabled in [%[2]s], but it cannot retrieve group memberships from Microsoft Graph without %[3]q enabled or a %[4]q configured; "+
-					"fix this by either disabling %[1]q, enabling %[3]q, or granting the app the GroupMember.Read.All application permission and configuring a %[4]q",
+					"fix this by either disabling %[1]q, enabling %[3]q, or granting the app the GroupMember.Read.All and User.Read.All application permissions and configuring a %[4]q",
 				flowsEntraAuthKey, flowsSection, registerDeviceKey, clientSecret))
 		}
 	}
