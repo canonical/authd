@@ -2573,8 +2573,8 @@ func (b *Broker) routeMFAInitError(mfaErr *himmelblau.MFAError, session *session
 
 	switch mfaErr.AADSTS {
 	case 50053:
-		log.Noticef(context.Background(), "Account locked for user %q (AADSTS50053)", session.username)
-		return AuthDenied, errorMessage{Message: "Your account is locked. Please try again later or contact your administrator."}
+		log.Noticef(context.Background(), "Entra sign-in blocked for user %q (AADSTS50053)", session.username)
+		return AuthDenied, errorMessage{Message: "Microsoft Entra blocked this sign-in. Please try again later or contact your administrator."}
 	case 50055:
 		log.Noticef(context.Background(), "Entra password expired for user %q", session.username)
 		return AuthDenied, errorMessage{Message: "Your password has expired. Please change it via the Entra portal."}
@@ -2592,9 +2592,9 @@ func (b *Broker) routeMFAInitError(mfaErr *himmelblau.MFAError, session *session
 		log.Noticef(context.Background(), "Interactive authentication required for user %q (AADSTS16000)", session.username)
 		if b.cfg.flows.DeviceAuth {
 			session.nextAuthModes = []string{authmodes.Device, authmodes.DeviceQr}
-			return AuthNext, errorMessage{Message: "MFA registration required. Please complete setup using the device code flow."}
+			return AuthNext, errorMessage{Message: "Microsoft Entra requires interactive sign-in. Please continue using the device code flow."}
 		}
-		return AuthDenied, errorMessage{Message: "MFA registration required, but the device code flow is disabled. Please contact your administrator."}
+		return AuthDenied, errorMessage{Message: "Microsoft Entra requires interactive sign-in, but the device code flow is disabled. Please contact your administrator."}
 	case 50126:
 		log.Noticef(context.Background(), "Invalid credentials for user %q", session.username)
 		return AuthRetry, errorMessage{Message: "Incorrect password, please try again."}
