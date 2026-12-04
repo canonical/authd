@@ -176,19 +176,28 @@ func sessionNotFoundError(sessionID string) error {
 	return fmt.Errorf("no broker found for session %q", sessionID)
 }
 
-// NewSession create a new session for the broker and store the sessionID on the manager.
-// The connectionID identifies the client connection that requested the session.
+// NewSession starts a session without a known Unix name and associates it with the requesting client connection.
 func (m *Manager) NewSession(brokerID, username, lang, mode, providerID, serviceName, connectionID string) (sessionID string, encryptionKey string, err error) {
+	return m.NewSessionForUser(brokerID, username, lang, mode, providerID, serviceName, "", connectionID)
+}
+
+// NewSessionForUser starts a broker session for providerUsername and associates it with the requesting client connection.
+// If authd has selected an existing account, unixUsername is its canonical Unix name; otherwise it is empty.
+func (m *Manager) NewSessionForUser(brokerID, providerUsername, lang, mode, providerID, serviceName, unixUsername, connectionID string) (sessionID string, encryptionKey string, err error) {
 	broker, err := m.BrokerFromID(brokerID)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid broker: %v", err)
 	}
 
-	sessionID, encryptionKey, err = broker.newSession(context.Background(), username, lang, mode, providerID)
+	sessionID, encryptionKey, err = broker.newSession(context.Background(), providerUsername, lang, mode, providerID, unixUsername)
 	if err != nil {
 		return "", "", err
 	}
 
+	username := unixUsername
+	if username == "" {
+		username = providerUsername
+	}
 	m.transactionsToBrokerMu.Lock()
 	defer m.transactionsToBrokerMu.Unlock()
 	log.Debugf(context.Background(), "%s: New %s session for %q",

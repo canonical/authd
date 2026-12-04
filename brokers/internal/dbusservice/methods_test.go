@@ -50,7 +50,7 @@ func TestNewSession(t *testing.T) {
 
 	iface := newInterfaceForTests(t)
 
-	id, key, dbusErr := iface.NewSession(testSender, "user@example.com", "lang", sessionmode.Login, "provider-id")
+	id, key, dbusErr := iface.NewSession(testSender, "user@example.com", "lang", sessionmode.Login, "")
 	require.Nil(t, dbusErr, "NewSession should not return a D-Bus error")
 	require.NotEmpty(t, id, "NewSession should return a session ID")
 	require.NotEmpty(t, key, "NewSession should return an encryption key")
