@@ -344,7 +344,8 @@ func (b *Broker) NewSession(ctx context.Context, username, lang, mode, providerI
 		info.pwdChange = canReset
 	}
 
-	if _, ok := exampleUsers[username]; !ok && strings.HasPrefix(username, UserIntegrationLocalGroupsPrefix) {
+	if _, ok := exampleUsers[username]; !ok &&
+		(strings.HasPrefix(username, UserIntegrationLocalGroupsPrefix) || strings.HasPrefix(username, UserIntegrationDeniedPolicyPrefix)) {
 		exampleUsers[username] = userInfoBroker{Password: "goodpass"}
 	}
 
@@ -862,6 +863,10 @@ func (b *Broker) handleIsAuthenticated(ctx context.Context, sessionInfo sessionI
 		} else {
 			return auth.Denied, `{"message": "challenge timeout "}`
 		}
+	}
+
+	if strings.HasPrefix(sessionInfo.username, UserIntegrationDeniedPolicyPrefix) {
+		return auth.Denied, fmt.Sprintf(`{"message":"Your user account is disabled, please contact your administrator.","code":%q}`, auth.DenialCodePermissionDenied)
 	}
 
 	return auth.Granted, fmt.Sprintf(`{"userinfo": %s}`, userInfoFromName(sessionInfo.username))
