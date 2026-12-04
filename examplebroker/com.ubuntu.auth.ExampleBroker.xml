@@ -25,6 +25,8 @@
         <arg type="s" direction="in" name="authenticationModeName"/>
         <arg type="a{ss}" direction="out"  name="uiLayoutInfo"/>
     </method>
+    <!-- For the reply format, see IsAuthenticated in
+         ../brokers/internal/dbusservice/interfaces/com.ubuntu.authd.BrokerV3.xml -->
     <method name="IsAuthenticated">
         <arg type="s" direction="in" name="sessionID"/>
         <arg type="s" direction="in" name="authenticationData"/>

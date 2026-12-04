@@ -17,6 +17,20 @@
         <arg type="s" direction="in" name="authenticationModeName" />
         <arg type="a{ss}" direction="out" name="uiLayoutInfo" />
     </method>
+    <!-- data is a D-Bus string containing a JSON value. Send a JSON object
+         for each access result. An empty string is accepted as {} only for
+         "next", "denied-max-tries", and "cancelled":
+           - "granted": {"userinfo": {...}, "message": "..."} (message optional)
+           - "denied": {"message": "...", "errorCode": "..."} (errorCode optional)
+           - "retry": {"message": "..."}
+           - "next", "denied-max-tries": {"message": "..."} or {}
+           - "cancelled": {}
+
+         Set "errorCode" to "permission-denied" for a terminal account, device,
+         policy, or configuration denial with a message safe to show at login,
+         e.g.
+           {"message": "Account disabled", "errorCode": "permission-denied"}
+         The PAM module ignores unknown or non-string error codes. -->
     <method name="IsAuthenticated">
         <arg type="s" direction="in" name="sessionID" />
         <arg type="s" direction="in" name="authenticationData" />
