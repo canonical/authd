@@ -2161,6 +2161,68 @@ func TestGdmModel(t *testing.T) {
 				msg:    "invalid json data from provider: invalid character 'i' looking for beginning of value",
 			},
 		},
+		"Error_on_authentication_client_policy_denial": {
+			clientOptions: append(slices.Clone(singleBrokerClientOptions),
+				pam_test.WithGetBrokerReturn(firstBrokerInfo.Id, nil),
+				pam_test.WithIsAuthenticatedReturn(&authd.IAResponse{
+					Access: auth.Denied,
+					Msg:    `{"message":"Account disabled","code":"permission-denied"}`,
+				}, nil),
+			),
+			pamUser: "pam-preset-user-and-daemon-selected-broker",
+			messages: []tea.Msg{
+				gdmTestSendAuthDataWhenReady{&authd.IARequest_AuthenticationData_Secret{
+					Secret: "gdm-good-password",
+				}},
+			},
+			wantSelectedBroker: firstBrokerInfo.Id,
+			wantGdmEvents:      []gdm.EventType{gdm.EventType_authEvent},
+			wantGdmAuthRes:     []*authd.IAResponse{{Access: auth.Denied, Msg: "Account disabled"}},
+			wantStage:          gdmTestIgnoreStage,
+			wantPAMReturnValue: pamError{status: pam.ErrAuth, msg: "Account disabled"},
+		},
+		"Error_on_authentication_client_policy_denial_with_empty_message": {
+			clientOptions: append(slices.Clone(singleBrokerClientOptions),
+				pam_test.WithGetBrokerReturn(firstBrokerInfo.Id, nil),
+				pam_test.WithIsAuthenticatedReturn(&authd.IAResponse{
+					Access: auth.Denied,
+					Msg:    `{"message":"","code":"permission-denied"}`,
+				}, nil),
+			),
+			pamUser: "pam-preset-user-and-daemon-selected-broker",
+			messages: []tea.Msg{
+				gdmTestSendAuthDataWhenReady{&authd.IARequest_AuthenticationData_Secret{
+					Secret: "gdm-good-password",
+				}},
+			},
+			wantSelectedBroker: firstBrokerInfo.Id,
+			wantGdmEvents:      []gdm.EventType{gdm.EventType_authEvent},
+			wantGdmAuthRes:     []*authd.IAResponse{{Access: auth.Denied, Msg: "Access denied"}},
+			wantStage:          gdmTestIgnoreStage,
+			wantPAMReturnValue: pamError{status: pam.ErrAuth, msg: "Access denied"},
+		},
+		"Error_on_authentication_client_denied_with_unrecognized_code": {
+			clientOptions: append(slices.Clone(singleBrokerClientOptions),
+				pam_test.WithGetBrokerReturn(firstBrokerInfo.Id, nil),
+				pam_test.WithIsAuthenticatedReturn(&authd.IAResponse{
+					Access: auth.Denied,
+					Msg:    `{"message":"Authentication failure: you're not allowed!","code":"unrecognized"}`,
+				}, nil),
+			),
+			pamUser: "pam-preset-user-and-daemon-selected-broker",
+			messages: []tea.Msg{
+				gdmTestSendAuthDataWhenReady{&authd.IARequest_AuthenticationData_Secret{
+					Secret: "gdm-wrong-password",
+				}},
+			},
+			wantSelectedBroker: firstBrokerInfo.Id,
+			wantNoGdmEvents:    []gdm.EventType{gdm.EventType_authEvent},
+			wantStage:          gdmTestIgnoreStage,
+			wantPAMReturnValue: pamError{
+				status: pam.ErrAuth,
+				msg:    "Authentication failure: you're not allowed!",
+			},
+		},
 		"Error_on_authentication_client_denied_because_of_wrong_password_-_with_error_message": {
 			clientOptions: append(slices.Clone(singleBrokerClientOptions),
 				pam_test.WithIsAuthenticatedWantSecret("gdm-good-password"),
@@ -2812,6 +2874,29 @@ func TestGdmModel(t *testing.T) {
 			require.Equal(t, tc.wantSelectedBroker, gdmHandler.selectedBrokerID)
 		})
 	}
+}
+
+func TestGdmPolicyDenialWhenDeliveryFails(t *testing.T) {
+	t.Parallel()
+
+	var attempts []*authd.IAResponse
+	mTx := pam_test.NewModuleTransactionDummy(gdm.DataConversationFunc(
+		func(data *gdm.Data) (*gdm.Data, error) {
+			attempts = append(attempts, data.GetEvent().GetAuthEvent().GetResponse())
+			return nil, errors.New("gdm rejected authEvent")
+		},
+	))
+	m := newUIModelForClients(mTx, Gdm, authd.SessionMode_LOGIN, nil, nil, nil)
+
+	_, cmd := m.Update(isAuthenticatedResultReceived{
+		access: auth.Denied,
+		msg:    `{"message":"Account disabled","code":"permission-denied"}`,
+	})
+
+	// The conversation must run before Bubble Tea can process the PAM error.
+	gdm_test.RequireEqualData(t, []*authd.IAResponse{{Access: auth.Denied, Msg: "Account disabled"}}, attempts)
+	require.Equal(t, []tea.Msg{pamError{status: pam.ErrAuth, msg: "Account disabled"}}, collectMessages(cmd))
+	require.Len(t, attempts, 1)
 }
 
 func TestMain(m *testing.M) {
