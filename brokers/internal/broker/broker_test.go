@@ -25,6 +25,7 @@ import (
 	"github.com/canonical/authd/brokers/internal/fido"
 	"github.com/canonical/authd/brokers/internal/password"
 	providerErrors "github.com/canonical/authd/brokers/internal/providers/errors"
+	"github.com/canonical/authd/brokers/internal/providers/genericprovider"
 	"github.com/canonical/authd/brokers/internal/providers/info"
 	"github.com/canonical/authd/brokers/internal/providers/msentraid/himmelblau"
 	"github.com/canonical/authd/brokers/internal/testutils"
@@ -2263,8 +2264,14 @@ func TestIsAuthenticatedProviderIDConflict(t *testing.T) {
 				}
 
 				require.Equal(t, broker.AuthDenied, access, "a reused username must not authorize a different identity")
+				var payload struct {
+					Message string `json:"message"`
+					Code    string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(data), &payload))
+				require.Empty(t, payload.Code)
 				if strings.HasSuffix(flow, "_refresh") {
-					require.Contains(t, data, "Authentication failure: account identity changed. Contact your administrator.",
+					require.Contains(t, payload.Message, "Authentication failure: account identity changed. Contact your administrator.",
 						"a refresh that identifies a different account must give the user identity-change guidance")
 				}
 				for _, path := range paths {
@@ -3992,10 +3999,12 @@ func TestIsAuthenticatedEntraAuthSurfacesForDisplayErrorOnFirstLogin(t *testing.
 
 	var payload struct {
 		Message string `json:"message"`
+		Code    string `json:"code"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(data), &payload))
 	require.Equal(t, graphPermMsg, payload.Message,
 		"a ForDisplayError from the group fetch must be surfaced verbatim, not replaced by the generic network message")
+	require.Equal(t, "permission-denied", payload.Code)
 	require.NotContains(t, payload.Message, "network connection")
 }
 
@@ -5195,9 +5204,11 @@ func TestIsAuthenticatedEntraMFAWaitDenialReturnsAuthDenied(t *testing.T) {
 
 	var payload struct {
 		Message string `json:"message"`
+		Code    string `json:"code"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(data), &payload))
 	require.Contains(t, payload.Message, "denied")
+	require.Equal(t, "permission-denied", payload.Code)
 }
 
 func TestIsAuthenticatedEntraMFAWaitTimeoutReturnsAuthNext(t *testing.T) {
@@ -5344,24 +5355,27 @@ func TestEntraAuthRoutesAADSTSErrors(t *testing.T) {
 		wantNextModes []string
 		wantMsg       string
 		wantReport    bool
+		wantCode      string
 	}{
-		"Sign_in_blocked":                              {aadsts: 50053, wantAccess: broker.AuthDenied, wantMsg: "Microsoft Entra blocked this sign-in"},
-		"Password_expired":                             {aadsts: 50055, wantAccess: broker.AuthDenied, wantMsg: "expired"},
-		"External_server_retryable":                    {aadsts: 90006, wantAccess: broker.AuthRetry, wantMsg: "temporary error"},
-		"Tenant_throttling":                            {aadsts: 90055, wantAccess: broker.AuthRetry, wantMsg: "temporary error"},
-		"Invalid_credentials_retry":                    {aadsts: 50126, wantAccess: broker.AuthRetry, wantMsg: "Incorrect password"},
-		"Previous_MFA_request_not_completed":           {aadsts: 500121, wantAccess: broker.AuthRetry, wantMsg: "previous MFA prompt was not completed"},
-		"Conditional_access_blocked":                   {aadsts: 53003, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "Conditional Access"},
-		"Interactive_auth_to_device":                   {aadsts: 16000, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "requires interactive sign-in. Please continue using the device code flow"},
-		"Interactive_auth_denied_when_device_disabled": {aadsts: 16000, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "requires interactive sign-in, but the device code flow is disabled"},
-		"MFA_enrollment_to_device":                     {aadsts: 50072, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
-		"MFA_enrollment_alt_to_device":                 {aadsts: 50079, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
-		"Authenticator_registration_to_device":         {aadsts: 50203, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
-		"MFA_enrollment_denied_when_device_disabled":   {aadsts: 50072, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "disabled"},
-		"User_not_found_by_aadsts_code":                {aadsts: 50034, wantAccess: broker.AuthDenied, wantMsg: "does not exist"},
-		"MFA_required_to_device":                       {category: himmelblau.MFAErrorRequired, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA is required"},
-		"MFA_required_denied_when_device_disabled":     {category: himmelblau.MFAErrorRequired, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "disabled"},
-		"Unhandled_AADSTS_denied":                      {aadsts: 99999, wantAccess: broker.AuthDenied, wantMsg: "AADSTS99999: simulated error. Please report this error", wantReport: true},
+		"Sign_in_blocked":                                {aadsts: 50053, wantAccess: broker.AuthDenied, wantMsg: "Microsoft Entra blocked this sign-in", wantCode: "permission-denied"},
+		"Password_expired":                               {aadsts: 50055, wantAccess: broker.AuthDenied, wantMsg: "expired", wantCode: "permission-denied"},
+		"Account_disabled":                               {aadsts: 50057, wantAccess: broker.AuthDenied, wantMsg: "disabled", wantCode: "permission-denied"},
+		"External_server_retryable":                      {aadsts: 90006, wantAccess: broker.AuthRetry, wantMsg: "temporary error"},
+		"Tenant_throttling":                              {aadsts: 90055, wantAccess: broker.AuthRetry, wantMsg: "temporary error"},
+		"Invalid_credentials_retry":                      {aadsts: 50126, wantAccess: broker.AuthRetry, wantMsg: "Incorrect password"},
+		"Previous_MFA_request_not_completed":             {aadsts: 500121, wantAccess: broker.AuthRetry, wantMsg: "previous MFA prompt was not completed"},
+		"Conditional_access_blocked":                     {aadsts: 53003, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "Conditional Access"},
+		"Conditional_access_denied_when_device_disabled": {aadsts: 53003, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "Conditional Access", wantCode: "permission-denied"},
+		"Interactive_auth_to_device":                     {aadsts: 16000, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "requires interactive sign-in. Please continue using the device code flow"},
+		"Interactive_auth_denied_when_device_disabled":   {aadsts: 16000, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "requires interactive sign-in, but the device code flow is disabled", wantCode: "permission-denied"},
+		"MFA_enrollment_to_device":                       {aadsts: 50072, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
+		"MFA_enrollment_alt_to_device":                   {aadsts: 50079, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
+		"Authenticator_registration_to_device":           {aadsts: 50203, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA registration required"},
+		"MFA_enrollment_denied_when_device_disabled":     {aadsts: 50072, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "disabled", wantCode: "permission-denied"},
+		"User_not_found_by_aadsts_code":                  {aadsts: 50034, wantAccess: broker.AuthDenied, wantMsg: "does not exist"},
+		"MFA_required_to_device":                         {category: himmelblau.MFAErrorRequired, wantAccess: broker.AuthNext, wantNextModes: []string{authmodes.Device, authmodes.DeviceQr}, wantMsg: "MFA is required"},
+		"MFA_required_denied_when_device_disabled":       {category: himmelblau.MFAErrorRequired, deviceAuthDisabled: true, wantAccess: broker.AuthDenied, wantMsg: "disabled", wantCode: "permission-denied"},
+		"Unhandled_AADSTS_denied":                        {aadsts: 99999, wantAccess: broker.AuthDenied, wantMsg: "AADSTS99999: simulated error. Please report this error", wantReport: true},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -5403,9 +5417,11 @@ func TestEntraAuthRoutesAADSTSErrors(t *testing.T) {
 
 			var payload struct {
 				Message string `json:"message"`
+				Code    string `json:"code"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(data), &payload))
 			require.Contains(t, payload.Message, tc.wantMsg)
+			require.Equal(t, tc.wantCode, payload.Code)
 			if tc.wantReport {
 				require.Contains(t, payload.Message, "Please report this error")
 			} else {
@@ -5689,9 +5705,11 @@ func TestIsAuthenticatedEntraMFACodeDenied(t *testing.T) {
 
 	var payload struct {
 		Message string `json:"message"`
+		Code    string `json:"code"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(data), &payload))
 	require.Contains(t, payload.Message, "denied")
+	require.Equal(t, "permission-denied", payload.Code)
 }
 
 // TestIsAuthenticatedEntraMFACodeFailureRoutesBack verifies that a non-denial
@@ -8219,9 +8237,16 @@ func TestEntraAuthFidoFallbackDoesNotLoopToPasswordAfterPasswordFidoFailure(t *t
 	_, err = b.SelectAuthenticationMode(sessionID, authmodes.EntraAuthFido)
 	require.NoError(t, err)
 
-	access, _, err = b.IsAuthenticated(sessionID, "{}")
+	var data string
+	access, data, err = b.IsAuthenticated(sessionID, "{}")
 	require.NoError(t, err)
 	require.Equal(t, broker.AuthDenied, access)
+	var payload struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(data), &payload))
+	require.Equal(t, "permission-denied", payload.Code)
 	require.Equal(t, 2, fidoMock.assertCalls,
 		"the denial must come from the second FIDO assertion, not an earlier guard")
 	require.NoFileExists(t, b.PasswordFilepathForSession(sessionID))
@@ -8355,6 +8380,7 @@ func TestIsAuthenticatedEntraAuthFidoAssertionErrors(t *testing.T) {
 		wantAccess      string
 		wantNextModes   []string
 		wantMsgContains string
+		wantCode        string
 	}{
 		"PIN_required_routes_to_pin_mode": {
 			assertErr:       fido.ErrPINRequired,
@@ -8372,16 +8398,19 @@ func TestIsAuthenticatedEntraAuthFidoAssertionErrors(t *testing.T) {
 			assertErr:       fido.ErrPINBlocked,
 			wantAccess:      broker.AuthDenied,
 			wantMsgContains: "blocked",
+			wantCode:        "permission-denied",
 		},
 		"Hard_blocked_PIN_requires_reset": {
 			assertErr:       fido.ErrPINResetRequired,
 			wantAccess:      broker.AuthDenied,
 			wantMsgContains: "reset",
+			wantCode:        "permission-denied",
 		},
 		"PIN_change_required_denies": {
 			assertErr:       fido.ErrPINChangeRequired,
 			wantAccess:      broker.AuthDenied,
 			wantMsgContains: "PIN to be changed",
+			wantCode:        "permission-denied",
 		},
 		"Touch_timeout_retries_the_same_mode": {
 			assertErr:       fido.ErrTimeout,
@@ -8444,9 +8473,11 @@ func TestIsAuthenticatedEntraAuthFidoAssertionErrors(t *testing.T) {
 			if tc.wantMsgContains != "" {
 				var payload struct {
 					Message string `json:"message"`
+					Code    string `json:"code"`
 				}
 				require.NoError(t, json.Unmarshal([]byte(data), &payload))
 				require.Contains(t, payload.Message, tc.wantMsgContains)
+				require.Equal(t, tc.wantCode, payload.Code)
 			}
 
 			require.NoFileExists(t, b.PasswordFilepathForSession(sessionID))
@@ -8541,13 +8572,55 @@ func TestIsAuthenticatedEntraAuthFidoRejectedByEntra(t *testing.T) {
 			sessionID, key := newSessionForTests(t, b, "test-user@email.com", sessionmode.Login)
 			advanceToEntraAuthFido(t, b, sessionID, key)
 
-			access, _, err := b.IsAuthenticated(sessionID, "{}")
+			access, data, err := b.IsAuthenticated(sessionID, "{}")
 			require.NoError(t, err)
 			require.Equal(t, tc.wantAccess, access)
+			if tc.denied {
+				var payload struct {
+					Message string `json:"message"`
+					Code    string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(data), &payload))
+				require.Equal(t, "permission-denied", payload.Code)
+			}
 			if tc.wantNextModes != nil {
 				require.Equal(t, tc.wantNextModes, b.GetNextAuthModes(sessionID))
 			}
 			require.NoFileExists(t, b.PasswordFilepathForSession(sessionID))
 		})
 	}
+}
+
+func TestIsAuthenticatedEmailNotVerifiedSetsPermissionDeniedCode(t *testing.T) {
+	t.Parallel()
+
+	b := newBrokerForTests(t, &brokerForTestConfig{
+		Config:          broker.Config{DataDir: t.TempDir()},
+		allUsersAllowed: true,
+		provider:        genericprovider.New(),
+		tokenHandlerOptions: &testutils.TokenHandlerOptions{
+			IDTokenClaims: []map[string]interface{}{
+				{
+					"sub":            "user-id",
+					"email":          "test-user@email.com",
+					"email_verified": false,
+				},
+			},
+		},
+	})
+
+	sessionID, _ := newSessionForTests(t, b, "test-user@email.com", sessionmode.Login)
+	updateAuthModes(t, b, sessionID, authmodes.Device)
+
+	access, data, err := b.IsAuthenticated(sessionID, "{}")
+	require.NoError(t, err)
+	require.Equal(t, broker.AuthDenied, access)
+
+	var payload struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(data), &payload))
+	require.Equal(t, "Authentication failure: email not verified", payload.Message)
+	require.Equal(t, "permission-denied", payload.Code)
 }

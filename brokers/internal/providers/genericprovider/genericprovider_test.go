@@ -16,10 +16,12 @@ func TestGetUserInfo(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
-		claims      map[string]interface{}
-		wantUser    info.User
-		wantErr     bool
-		wantErrType error
+		claims           map[string]interface{}
+		wantUser         info.User
+		wantErr          bool
+		wantMissingClaim string
+		wantForDisplay   bool
+		wantErrIs        error
 	}{
 		"Successfully_get_user_info_with_all_fields": {
 			claims: map[string]interface{}{
@@ -59,8 +61,10 @@ func TestGetUserInfo(t *testing.T) {
 				"sub":   "sub123",
 				"email": "user@example.com",
 			},
-			wantErr:     true,
-			wantErrType: &providerErrors.MissingClaimError{Claim: "email_verified"},
+			wantErr:          true,
+			wantMissingClaim: "email_verified",
+			wantForDisplay:   true,
+			wantErrIs:        providerErrors.ErrEmailNotVerified,
 		},
 		"Error_when_email_is_not_verified": {
 			claims: map[string]interface{}{
@@ -68,8 +72,9 @@ func TestGetUserInfo(t *testing.T) {
 				"sub":            "sub123",
 				"email_verified": false,
 			},
-			wantErr:     true,
-			wantErrType: &providerErrors.ForDisplayError{},
+			wantErr:        true,
+			wantForDisplay: true,
+			wantErrIs:      providerErrors.ErrEmailNotVerified,
 		},
 	}
 
@@ -85,8 +90,17 @@ func TestGetUserInfo(t *testing.T) {
 
 			if tc.wantErr {
 				require.Error(t, err)
-				if tc.wantErrType != nil {
-					require.ErrorAs(t, err, &tc.wantErrType)
+				if tc.wantMissingClaim != "" {
+					var missingClaimErr *providerErrors.MissingClaimError
+					require.ErrorAs(t, err, &missingClaimErr)
+					require.Equal(t, tc.wantMissingClaim, missingClaimErr.Claim)
+				}
+				if tc.wantForDisplay {
+					var forDisplayErr *providerErrors.ForDisplayError
+					require.ErrorAs(t, err, &forDisplayErr)
+				}
+				if tc.wantErrIs != nil {
+					require.ErrorIs(t, err, tc.wantErrIs)
 				}
 				return
 			}
