@@ -112,7 +112,7 @@ def login(
         browser.capture_snapshot(screenshot_dir, "device-login-confirm-signin")
         browser.send_key_taps([Gdk.KEY_Return])
 
-    browser.wait_for_pattern("You have signed in")
+    browser.wait_for_pattern("You have signed in", timeout_ms=30000)
     browser.wait_for_stable_page()
     browser.capture_snapshot(screenshot_dir, "device-login-success")
 
