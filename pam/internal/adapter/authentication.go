@@ -25,6 +25,8 @@ import (
 )
 
 const (
+	defaultAuthDeniedMessage = "Access denied"
+
 	// cancellationWait is the time that we are waiting for the cancellation to be
 	// delivered to the brokers, but also it's used to compute the time we should
 	// wait for the fully cancellation to have completed once delivered.
@@ -396,14 +398,15 @@ func (m authenticationModel) Update(msg tea.Msg) (authModel authenticationModel,
 			m.authTracker.finish()
 		}()
 
-		var authMsg string
+		var reply authMessage
 		if msg.access != auth.Cancelled {
 			var err error
-			authMsg, err = grantedTolerantMsg(msg.access, msg.msg)
+			reply, err = parseAuthMessage(msg.access, msg.msg)
 			if err != nil {
 				return m, sendEvent(pamError{status: pam.ErrSystem, msg: err.Error()})
 			}
 		}
+		authMsg := reply.message
 
 		switch msg.access {
 		case auth.Granted:
@@ -443,7 +446,7 @@ func (m authenticationModel) Update(msg tea.Msg) (authModel authenticationModel,
 
 		case auth.Denied:
 			if authMsg == "" {
-				authMsg = "Access denied"
+				authMsg = defaultAuthDeniedMessage
 			}
 			return m, sendEvent(pamError{status: pam.ErrAuth, msg: authMsg})
 
@@ -618,38 +621,48 @@ func (m *authenticationModel) Reset() tea.Cmd {
 	return m.cancelIsAuthenticated()
 }
 
-// dataToMsg returns the data message from a given JSON message.
-func dataToMsg(data string) (string, error) {
-	if data == "" {
-		return "", nil
-	}
-
-	v := make(map[string]string)
-	if err := json.Unmarshal([]byte(data), &v); err != nil {
-		return "", fmt.Errorf("invalid json data from provider: %v", err)
-	}
-	if len(v) == 0 {
-		return "", nil
-	}
-
-	r, ok := v["message"]
-	if !ok {
-		return "", fmt.Errorf("no message entry in json data from provider: %v", v)
-	}
-	return r, nil
+type authMessage struct {
+	message string
+	code    string
 }
 
-// grantedTolerantMsg parses data via dataToMsg, treating a malformed or
-// unexpected message as non-fatal when access is auth.Granted: the message is
-// then a purely cosmetic notice, so an already-granted login must never fail
-// because of it. For any other access the error is returned unchanged.
-func grantedTolerantMsg(access string, data string) (string, error) {
-	msg, err := dataToMsg(data)
+// dataToMsg decodes the JSON message payload returned by a broker.
+func dataToMsg(data string) (authMessage, error) {
+	if data == "" {
+		return authMessage{}, nil
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(data), &fields); err != nil {
+		return authMessage{}, fmt.Errorf("invalid json data from provider: %v", err)
+	}
+	if len(fields) == 0 {
+		return authMessage{}, nil
+	}
+
+	rawMessage, ok := fields["message"]
+	if !ok {
+		return authMessage{}, fmt.Errorf("no message entry in json data from provider")
+	}
+	var reply authMessage
+	if err := json.Unmarshal(rawMessage, &reply.message); err != nil {
+		return authMessage{}, fmt.Errorf("invalid json data from provider: %v", err)
+	}
+	if rawCode, ok := fields["code"]; ok {
+		// An invalid optional code must not change how the login ends.
+		_ = json.Unmarshal(rawCode, &reply.code)
+	}
+	return reply, nil
+}
+
+// parseAuthMessage ignores malformed notices on an already-granted login.
+func parseAuthMessage(access string, data string) (authMessage, error) {
+	reply, err := dataToMsg(data)
 	if err != nil && access == auth.Granted {
 		log.Warningf(context.TODO(), "Ignoring invalid granted message: %v", err)
-		return "", nil
+		return authMessage{}, nil
 	}
-	return msg, err
+	return reply, err
 }
 
 func (authData *isAuthenticatedRequestedSend) encryptSecretIfPresent(publicKey *rsa.PublicKey) (*string, error) {

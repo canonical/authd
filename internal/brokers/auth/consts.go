@@ -16,6 +16,11 @@ const (
 	Next = "next"
 )
 
+// DenialCodePermissionDenied is an optional code for a terminal account,
+// device, policy, or configuration denial whose message can be shown on
+// a login screen.
+const DenialCodePermissionDenied = "permission-denied"
+
 // Replies is the list of all possible authentication replies.
 var Replies = []string{Granted, Denied, DeniedMaxTries, Cancelled, Retry, Next}
 

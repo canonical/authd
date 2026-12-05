@@ -25,6 +25,13 @@
         <arg type="s" direction="in" name="authenticationModeName"/>
         <arg type="a{ss}" direction="out"  name="uiLayoutInfo"/>
     </method>
+    <!-- On "denied", data must include a string "message". Set the optional
+         string "code" to "permission-denied" for a terminal account, device,
+         policy, or configuration denial whose message is safe to show on the
+         login screen. The code does not change the authentication result.
+
+         On "granted", an optional "message" beside "userinfo" lets the
+         broker show an informational notice. Omit it when none is needed. -->
     <method name="IsAuthenticated">
         <arg type="s" direction="in" name="sessionID"/>
         <arg type="s" direction="in" name="authenticationData"/>
