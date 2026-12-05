@@ -20,9 +20,17 @@ type userInfoMessage struct {
 
 func (userInfoMessage) isAuthenticatedDataResponse() {}
 
+// Keep in sync with internal/brokers/auth.DenialCodePermissionDenied.
+const denialCodePermissionDenied = "permission-denied"
+
 // errorMessage represents the error message that is returned to authd.
 type errorMessage struct {
 	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
 }
 
 func (errorMessage) isAuthenticatedDataResponse() {}
+
+func permissionDeniedMessage(msg string) errorMessage {
+	return errorMessage{Message: msg, Code: denialCodePermissionDenied}
+}

@@ -2,7 +2,6 @@
 package genericprovider
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -58,13 +57,13 @@ func (p GenericProvider) GetUserInfo(claimer info.Claimer, _ bool) (info.User, e
 	if !present {
 		return info.User{}, &providerErrors.ForDisplayError{
 			Message: "Authentication failure: email not verified",
-			Err:     providerErrors.NewMissingClaimError("email_verified"),
+			Err:     fmt.Errorf("%w: %w", providerErrors.ErrEmailNotVerified, providerErrors.NewMissingClaimError("email_verified")),
 		}
 	}
 	if verified, ok := rawEmailVerified.(bool); !ok || !verified {
 		return info.User{}, &providerErrors.ForDisplayError{
 			Message: "Authentication failure: email not verified",
-			Err:     errors.New("email_verified claim value is false or malformed"),
+			Err:     fmt.Errorf("%w: email_verified claim value is false or malformed", providerErrors.ErrEmailNotVerified),
 		}
 	}
 

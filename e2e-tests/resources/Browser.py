@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 
 from RecordingUtils import current_test_name_for_filename
 from robot.api import logger
@@ -32,18 +33,24 @@ def _stream_to_stderr(stream, lines):
             lines.append(stripped)
 
 
+@dataclass(repr=False)
+class _Login:
+    process: subprocess.Popen[str]
+    stdout_thread: threading.Thread
+    lines: list[str]
+
+
 @library
 class Browser:
     """Library for browser automation using a headless browser."""
 
     @keyword
-    def login(self, usercode: str, output_dir: str = "."):
-        """Perform device code flow with the given username, password and
-        usercode using a broker-specific browser automation script. The window
-        opened by the script is run off screen using Xvfb unless ``SHOW_WEBVIEW``
-        is set. Output is streamed to stderr in real time and also logged to the
-        Robot Framework log file after the process completes.
-        The ``BROKER`` environment variable selects which login script to use.
+    def start_login(self, usercode: str, output_dir: str = ".") -> _Login:
+        """Start device-code login using the script selected by ``BROKER``.
+
+        The browser runs off screen unless ``SHOW_WEBVIEW`` is set. Its
+        output is streamed to stderr. Call ``Wait For Login`` to check its
+        result and add the output to the Robot Framework log.
         """
         broker = os.environ.get("BROKER")
         script = _BROKER_LOGIN_SCRIPTS.get(broker)
@@ -81,11 +88,16 @@ class Browser:
             target=_stream_to_stderr, args=(process.stdout, lines), daemon=True
         )
         stdout_thread.start()
-        process.wait()
-        stdout_thread.join()
+        return _Login(process, stdout_thread, lines)
 
-        for line in lines:
+    @keyword
+    def wait_for_login(self, login: _Login) -> None:
+        """Wait for a started login and check the browser exit status."""
+        returncode = login.process.wait()
+        login.stdout_thread.join()
+
+        for line in login.lines:
             logger.info(line)
 
-        if process.returncode != 0:
-            raise RuntimeError(f"Browser login failed (exit code {process.returncode})")
+        if returncode != 0:
+            raise RuntimeError(f"Browser login failed (exit code {returncode})")

@@ -13,6 +13,9 @@ var ErrDeviceDisabled = stderrors.New("device is disabled")
 // ErrInvalidRedirectURI is returned when the redirect URI of the client application is missing or invalid.
 var ErrInvalidRedirectURI = stderrors.New("invalid redirect URI")
 
+// ErrEmailNotVerified is returned when the identity provider does not confirm the user's email address.
+var ErrEmailNotVerified = stderrors.New("email not verified")
+
 // RetryWithDeviceCodeFlowError is returned when token acquisition fails and the user should retry
 // using device code flow (e.g. because the device was deleted by an administrator).
 type RetryWithDeviceCodeFlowError struct {
