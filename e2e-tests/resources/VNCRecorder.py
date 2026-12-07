@@ -148,21 +148,21 @@ class VNCRecorder:
             "1",
             "-i",
             f"{display}.0",
-            # H.265 encoder: better compression than VP9, supported in Firefox 130+, Chrome 107+
+            # Chrome on Linux can play H.264 recordings.
             "-codec:v",
-            "libx265",
-            # Constant Rate Factor: quality scale 0-51, lower = better; 32 is good for screen content
+            "libx264",
+            # Constant Rate Factor: quality scale 0-51, lower = better; 28 is good for screen content
             "-crf",
-            "32",
+            "28",
             # Encoding speed preset; 'fast' gives good compression with acceptable encoding time
             "-preset",
             "fast",
-            # Force 8-bit pixel format: browsers require yuv420p and won't play 10-bit H.265
+            # Force 8-bit pixel format for browser compatibility.
             "-pix_fmt",
             "yuv420p",
-            # Tag the stream as hvc1 (instead of default hev1) for broader browser compatibility
-            "-tag:v",
-            "hvc1",
+            # Put the metadata at the start so browsers can start playback early.
+            "-movflags",
+            "+faststart",
             # Preserve wall-clock gaps instead of speeding up delayed frames.
             "-fps_mode",
             "passthrough",
