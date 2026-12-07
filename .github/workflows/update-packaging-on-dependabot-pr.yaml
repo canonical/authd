@@ -7,10 +7,6 @@ name: Update packaging files on Dependabot PR
 #   * debian/copyright lists license and copyright data for vendor/ and
 #     vendor_rust/.
 #
-# This workflow regenerates the files and pushes them to the Dependabot branch.
-# The commit is created through the GitHub API so GitHub can verify its bot
-# signature. The generation jobs still have read-only permissions.
-#
 # It handles only the root Cargo and Go manifests. Dependencies in tools/,
 # brokers/, GitHub Actions, and submodules are not part of the
 # Debian package, so they do not need entries in debian/copyright.
@@ -22,19 +18,20 @@ name: Update packaging files on Dependabot PR
 # ubuntu:devel from the same filtered vendor tree.
 # Generation jobs run Cargo, cargo-vendor-filterer, Go, and a repository
 # script, which may execute dependency build code, so they have read-only
-# permissions. The separate commit-and-push job has the write token but only
-# applies the artifact and pushes it; it does not run code from the PR.
+# permissions. The separate apply-packaging-on-dependabot-pr workflow runs
+# from the default branch, checks the PR, and creates the signed commit
+# through the GitHub API without running PR code.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - 'Cargo.lock'
       - 'go.mod'
       - 'go.sum'
 
-# Allow one run per PR branch and cancel older runs after a new push.
+# Cancel superseded generation runs for the same PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
@@ -64,6 +61,7 @@ jobs:
         startsWith(github.event.pull_request.head.ref, 'dependabot/go_modules/')
       )
     runs-on: ubuntu-26.04 # ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu:noble
     env:
@@ -121,6 +119,7 @@ jobs:
           path: |
             Cargo.lock
             debian/control
+          if-no-files-found: error
           retention-days: 1
 
   generate-copyright:
@@ -129,10 +128,9 @@ jobs:
     # generate-cargo to recreate the Rust vendor tree consistently.
     needs: generate-cargo
     runs-on: ubuntu-26.04 # ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu:devel
-    outputs:
-      changed: ${{ steps.diff.outputs.changed }}
 
     steps:
       - uses: canonical/desktop-engineering/gh-actions/common/dpkg-install-speedup@main
@@ -231,116 +229,14 @@ jobs:
           # debian/copyright.
           scripts/generate-vendored-copyright vendor vendor_rust
 
-      - name: Check whether the packaging files changed
-        id: diff
-        run: |
-          # Compare file contents with HEAD
-          if git diff --quiet HEAD -- Cargo.lock debian/control debian/copyright; then
-            echo "Nothing to commit."
-            echo "changed=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "changed=true" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Upload regenerated packaging files
-        if: steps.diff.outputs.changed == 'true'
+      # The apply workflow checks whether the generated files changed.
+      - name: Upload packaging files
         uses: actions/upload-artifact@v7
         with:
-          name: packaging-files
+          name: packaging-files-${{ github.run_attempt }}
           path: |
             Cargo.lock
             debian/control
             debian/copyright
+          if-no-files-found: error
           retention-days: 1
-
-  commit-and-push:
-    name: Commit and push regenerated packaging files
-    needs: generate-copyright
-    if: needs.generate-copyright.outputs.changed == 'true'
-    runs-on: ubuntu-26.04 # ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout the PR branch
-        uses: actions/checkout@v7
-        with:
-          # Use the exact SHA used by generation. If the branch moved, the push
-          # must fail instead of applying stale files to the new tip.
-          ref: ${{ github.event.pull_request.head.sha }}
-          # The API calls use GH_TOKEN directly. Do not persist the checkout
-          # token in .git/config, where later commands could use it implicitly.
-          persist-credentials: false
-
-      # This job only applies the artifact. It does not run repository scripts,
-      # Cargo, or Go, so the write token is not exposed to PR code.
-      - name: Download regenerated packaging files
-        uses: actions/download-artifact@v8
-        with:
-          name: packaging-files
-
-      - name: Commit and push changes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          # head.ref is untrusted input. Passing it through the environment
-          # avoids putting it directly in shell syntax.
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: |-
-          # The API creates a commit even when all additions match the branch.
-          # Compare contents with HEAD
-          if git diff --quiet HEAD -- Cargo.lock debian/control debian/copyright; then
-            echo "Generated packaging files already match the PR branch."
-            exit 0
-          fi
-
-          BASE_SHA=$(git rev-parse HEAD)
-          COMMIT_RESPONSE=$(jq -n \
-            --arg repository "${REPOSITORY}" \
-            --arg branch "${HEAD_REF}" \
-            --arg expected_head_oid "${BASE_SHA}" \
-            --rawfile cargo_lock Cargo.lock \
-            --rawfile control debian/control \
-            --rawfile copyright debian/copyright \
-            '{
-              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }",
-              variables: {
-                input: {
-                  branch: {
-                    repositoryNameWithOwner: $repository,
-                    branchName: $branch
-                  },
-                  expectedHeadOid: $expected_head_oid,
-                  message: {
-                    headline: "Regenerate packaging files",
-                    body: "Generated by the update-packaging-on-dependabot-pr workflow:\n\n- Cargo.lock (using Cargo from Ubuntu Noble)\n- debian/control (XS-Vendored-Sources-Rust)\n- debian/copyright"
-                  },
-                  fileChanges: {
-                    additions: [
-                      {
-                        path: "Cargo.lock",
-                        contents: ($cargo_lock | @base64)
-                      },
-                      {
-                        path: "debian/control",
-                        contents: ($control | @base64)
-                      },
-                      {
-                        path: "debian/copyright",
-                        contents: ($copyright | @base64)
-                      }
-                    ]
-                  }
-                }
-              }
-            }' \
-            | gh api graphql \
-              --input -)
-
-          if ! jq -e '.data.createCommitOnBranch.commit.signature.isValid == true' \
-            <<<"${COMMIT_RESPONSE}" >/dev/null; then
-            echo "GitHub did not verify the generated commit signature." >&2
-            jq '.errors // .data.createCommitOnBranch.commit.signature' \
-              <<<"${COMMIT_RESPONSE}" >&2
-            exit 1
-          fi
