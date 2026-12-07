@@ -5015,71 +5015,93 @@ func TestDeviceAuthClearsStaleRegistrationAfterGroupSuccess(t *testing.T) {
 	require.Zero(t, cached.DeviceRegistrationDataObtainedAt)
 }
 
-// TestIsAuthenticatedPhoneAppOTPRoutesToMFACode verifies that PhoneAppOTP
-// (Authenticator TOTP) is routed to entra_mfa_code even when pollingInterval > 0,
-// and that AcquireTokenByMFAFlow is called with poll_attempt=0 and the user's code.
-func TestIsAuthenticatedPhoneAppOTPRoutesToMFACode(t *testing.T) {
+// TestIsAuthenticatedEntraCodeEntry covers code-entry challenges with a polling interval.
+func TestIsAuthenticatedEntraCodeEntry(t *testing.T) {
 	t.Parallel()
 
-	username := "test-user@email.com"
-	mfaAuthInfo := generateCachedInfo(t, tokenOptions{username: username, issuer: defaultIssuerURL})
-	provider := &mockEntraAuthProvider{
-		MockProvider: &testutils.MockProvider{},
-		flowState:    &himmelblau.MFAFlowState{},
-		challengeInfo: &himmelblau.MFAChallengeInfo{
-			Message:           "Please type in the code displayed on your authenticator app from your device:",
-			Method:            "PhoneAppOTP",
-			PollingIntervalMs: 5000, // positive — must NOT cause poll routing
-			MaxPollAttempts:   10,
+	const (
+		otpCode     = "123456"
+		emailPrompt = "We emailed a code to t***@email.com. Please enter it to sign in:"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		challenge himmelblau.MFAChallengeInfo
+		wantLabel string
+	}{
+		{
+			name: "PhoneAppOTP",
+			challenge: himmelblau.MFAChallengeInfo{
+				Method:            "PhoneAppOTP",
+				Message:           "Please type in the code displayed on your authenticator app from your device:",
+				PollingIntervalMs: 5000,
+				MaxPollAttempts:   10,
+			},
+			wantLabel: "Enter your MFA code",
 		},
-		mfaTokenResult: newMFATokenResult(mfaAuthInfo.Token),
+		{
+			name: "EmailOTP",
+			challenge: himmelblau.MFAChallengeInfo{
+				Method:            "EmailOTP",
+				Message:           emailPrompt,
+				PollingIntervalMs: 5000,
+				MaxPollAttempts:   10,
+			},
+			wantLabel: emailPrompt,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			username := "test-user@email.com"
+			mfaAuthInfo := generateCachedInfo(t, tokenOptions{username: username, issuer: defaultIssuerURL})
+			provider := &mockEntraAuthProvider{
+				MockProvider:   &testutils.MockProvider{},
+				flowState:      &himmelblau.MFAFlowState{},
+				challengeInfo:  &tc.challenge,
+				mfaTokenResult: newMFATokenResult(mfaAuthInfo.Token),
+			}
+
+			b := newBrokerForTests(t, &brokerForTestConfig{
+				Config:                broker.Config{DataDir: t.TempDir()},
+				ownerAllowed:          true,
+				firstUserBecomesOwner: true,
+				provider:              provider,
+				issuerURL:             defaultIssuerURL,
+			})
+
+			sessionID, key := newSessionForTests(t, b, username, sessionmode.Login)
+
+			// Submit the password to start the MFA challenge.
+			updateAuthModes(t, b, sessionID, authmodes.EntraAuth)
+			passwordAuthData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, "password", key))
+
+			access, data, err := b.IsAuthenticated(sessionID, passwordAuthData)
+			require.NoError(t, err)
+			require.Equal(t, broker.AuthNext, access)
+			require.Equal(t, "{}", data, "AuthNext after password should carry no message (avoids PAM read-delay)")
+			require.Equal(t, []string{authmodes.EntraMFACode}, b.GetNextAuthModes(sessionID))
+
+			err = b.SetAvailableMode(sessionID, authmodes.EntraMFACode)
+			require.NoError(t, err, "Setup: SetAvailableMode should not have returned an error")
+			layout, err := b.SelectAuthenticationMode(sessionID, authmodes.EntraMFACode)
+			require.NoError(t, err, "Setup: SelectAuthenticationMode should not have returned an error")
+			require.Equal(t, tc.wantLabel, layout["label"])
+
+			codeAuthData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, otpCode, key))
+			access, data, err = b.IsAuthenticated(sessionID, codeAuthData)
+			require.NoError(t, err)
+			require.Equal(t, broker.AuthGranted, access)
+			require.True(t, json.Valid([]byte(data)), "IsAuthenticated returned data must be valid JSON")
+			require.Equal(t, []int{0}, provider.recordedPollAttempts)
+			require.Equal(t, []string{otpCode}, provider.recordedChallengeData)
+
+			_, err = os.Stat(b.PasswordFilepathForSession(sessionID))
+			require.NoError(t, err, "Entra MFA completion should cache the offline password")
+			_, err = os.Stat(b.TokenPathForSession(sessionID))
+			require.NoError(t, err, "Entra MFA completion should cache the refreshed token")
+		})
 	}
-
-	b := newBrokerForTests(t, &brokerForTestConfig{
-		Config:                broker.Config{DataDir: t.TempDir()},
-		ownerAllowed:          true,
-		firstUserBecomesOwner: true,
-		provider:              provider,
-		issuerURL:             defaultIssuerURL,
-	})
-
-	sessionID, key := newSessionForTests(t, b, username, sessionmode.Login)
-
-	// Step 1: Submit password — broker should recognise PhoneAppOTP and offer entra_mfa_code.
-	updateAuthModes(t, b, sessionID, authmodes.EntraAuth)
-	passwordAuthData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, "password", key))
-
-	access, data, err := b.IsAuthenticated(sessionID, passwordAuthData)
-	require.NoError(t, err)
-	require.Equal(t, broker.AuthNext, access)
-	require.Equal(t, "{}", data, "AuthNext after password should carry no message (avoids PAM read-delay)")
-	require.Equal(t, []string{authmodes.EntraMFACode}, b.GetNextAuthModes(sessionID),
-		"PhoneAppOTP should route to entra_mfa_code, not entra_mfa_wait")
-
-	// Step 2: Submit the OTP code — should call AcquireTokenByMFAFlow with poll_attempt=0.
-	err = b.SetAvailableMode(sessionID, authmodes.EntraMFACode)
-	require.NoError(t, err, "Setup: SetAvailableMode should not have returned an error")
-	layout, err := b.SelectAuthenticationMode(sessionID, authmodes.EntraMFACode)
-	require.NoError(t, err, "Setup: SelectAuthenticationMode should not have returned an error")
-	require.Equal(t, "Enter your MFA code", layout["label"],
-		"The input label should remain generic")
-
-	otpCode := "123456"
-	otpAuthData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, otpCode, key))
-
-	access, data, err = b.IsAuthenticated(sessionID, otpAuthData)
-	require.NoError(t, err)
-	require.Equal(t, broker.AuthGranted, access)
-	require.True(t, json.Valid([]byte(data)), "IsAuthenticated returned data must be valid JSON")
-	require.Equal(t, []int{0}, provider.recordedPollAttempts,
-		"PhoneAppOTP must call AcquireTokenByMFAFlow with poll_attempt=0")
-	require.Equal(t, []string{otpCode}, provider.recordedChallengeData,
-		"PhoneAppOTP must pass the user-entered code as auth_data")
-
-	_, err = os.Stat(b.PasswordFilepathForSession(sessionID))
-	require.NoError(t, err, "Entra MFA completion should cache the offline password")
-	_, err = os.Stat(b.TokenPathForSession(sessionID))
-	require.NoError(t, err, "Entra MFA completion should cache the refreshed token")
 }
 
 // TestIsAuthenticatedEntraMFACodeWrongCodeRetries verifies that an incorrect or
@@ -6820,6 +6842,7 @@ func TestIsPromptMethod(t *testing.T) {
 		"PhoneAppOTP":           {method: "PhoneAppOTP", want: true},
 		"OneWaySMS":             {method: "OneWaySMS", want: true},
 		"ConsolidatedTelephony": {method: "ConsolidatedTelephony", want: true},
+		"EmailOTP":              {method: "EmailOTP", want: true},
 		"PhoneAppNotification":  {method: "PhoneAppNotification", want: false},
 		"CompanionApps":         {method: "CompanionAppsNotification", want: false},
 		"FidoKey":               {method: "FidoKey", want: false},
