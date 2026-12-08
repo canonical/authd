@@ -1,0 +1,182 @@
+name: Apply packaging files on Dependabot PR
+
+# Generation runs PR code with a read-only token. This workflow runs from the
+# default branch, checks the PR, and uses the artifact as data.
+on:
+  workflow_run:
+    workflows: ["Update packaging files on Dependabot PR"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  commit-and-push:
+    name: Commit and push regenerated packaging files
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/cargo/') ||
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/go_modules/')
+      )
+    concurrency:
+      # Wait for earlier applies before checking the branch head.
+      group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-26.04 # ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+      statuses: write
+
+    env:
+      REPOSITORY: ${{ github.repository }}
+      HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+      EXPECTED_HEAD_OID: ${{ github.event.workflow_run.head_sha }}
+
+    steps:
+      - name: Check Dependabot PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Check the PR author so maintainers can also trigger generation.
+          eligible=$(gh api --method GET "repos/${REPOSITORY}/pulls" \
+            --raw-field state=open \
+            --raw-field "head=${REPOSITORY%/*}:${HEAD_REF}" \
+            | jq -r --arg repo "${REPOSITORY}" --arg ref "${HEAD_REF}" \
+              --arg sha "${EXPECTED_HEAD_OID}" '
+                any(.[];
+                  .user.login == "dependabot[bot]" and
+                  .head.repo.full_name == $repo and
+                  .head.ref == $ref and
+                  .head.sha == $sha
+                )')
+          if [[ "${eligible}" == false ]]; then
+            echo "No open Dependabot PR matches this run's head."
+          fi
+          echo "eligible=${eligible}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download regenerated packaging files
+        if: steps.pr.outputs.eligible == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          # Reruns share a run ID, so the name must identify the attempt.
+          name: packaging-files-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/packaging-files
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Commit and push packaging changes
+        id: commit
+        if: steps.pr.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |-
+          artifact_dir="${RUNNER_TEMP}/packaging-files"
+          if [[ -L "${artifact_dir}" || -L "${artifact_dir}/debian" || ! -d "${artifact_dir}/debian" ]]; then
+            echo "Artifact did not provide a real debian directory" >&2
+            exit 1
+          fi
+
+          max_size=$((10 * 1024 * 1024))
+          current="${RUNNER_TEMP}/current-packaging-file"
+          changed=false
+          for file in Cargo.lock debian/control debian/copyright; do
+            generated="${artifact_dir}/${file}"
+            if [[ -L "${generated}" || ! -f "${generated}" ]]; then
+              echo "Artifact did not provide a regular file: ${file}" >&2
+              exit 1
+            fi
+            size=$(stat -c '%s' -- "${generated}")
+            if ((size > max_size)); then
+              echo "Artifact file is too large: ${file} (${size} bytes)" >&2
+              exit 1
+            fi
+
+            # Once a file differs, the rest only need validation.
+            if [[ "${changed}" == true ]]; then
+              continue
+            fi
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/${REPOSITORY}/contents/${file}?ref=${EXPECTED_HEAD_OID}" \
+              > "${current}"
+            if ! cmp -s "${current}" "${generated}"; then
+              changed=true
+            fi
+          done
+
+          # createCommitOnBranch creates an empty commit if the files match.
+          if [[ "${changed}" == false ]]; then
+            echo "Generated packaging files already match the PR branch."
+            exit 0
+          fi
+
+          COMMIT_RESPONSE=$(jq -n \
+            --arg repository "${REPOSITORY}" \
+            --arg branch "${HEAD_REF}" \
+            --arg expected_head_oid "${EXPECTED_HEAD_OID}" \
+            --rawfile cargo_lock "${artifact_dir}/Cargo.lock" \
+            --rawfile control "${artifact_dir}/debian/control" \
+            --rawfile copyright "${artifact_dir}/debian/copyright" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }",
+              variables: {
+                input: {
+                  branch: {
+                    repositoryNameWithOwner: $repository,
+                    branchName: $branch
+                  },
+                  expectedHeadOid: $expected_head_oid,
+                  message: {
+                    headline: "Regenerate packaging files",
+                    body: "Generated by the update-packaging-on-dependabot-pr workflow:\n\n- Cargo.lock (using Cargo from Ubuntu Noble)\n- debian/control (XS-Vendored-Sources-Rust)\n- debian/copyright"
+                  },
+                  fileChanges: {
+                    additions: [
+                      {path: "Cargo.lock", contents: ($cargo_lock | @base64)},
+                      {path: "debian/control", contents: ($control | @base64)},
+                      {path: "debian/copyright", contents: ($copyright | @base64)}
+                    ]
+                  }
+                }
+              }
+            }' \
+            | gh api graphql \
+              --input -)
+
+          commit_oid=$(jq -r '.data.createCommitOnBranch.commit.oid // empty' <<<"${COMMIT_RESPONSE}")
+          if [[ -n "${commit_oid}" ]]; then
+            echo "head_oid=${commit_oid}" >> "${GITHUB_OUTPUT}"
+          fi
+
+          if ! jq -e '.data.createCommitOnBranch.commit.signature.isValid == true' \
+            <<<"${COMMIT_RESPONSE}" >/dev/null; then
+            echo "GitHub did not verify the generated commit signature." >&2
+            jq '.errors // .data.createCommitOnBranch.commit.signature' \
+              <<<"${COMMIT_RESPONSE}" >&2
+            exit 1
+          fi
+
+      # workflow_run results do not appear on the PR.
+      - name: Report apply result on the PR
+        if: ${{ !cancelled() && steps.pr.outputs.eligible != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ job.status }}
+          STATUS_HEAD_OID: ${{ steps.commit.outputs.head_oid || env.EXPECTED_HEAD_OID }}
+        run: |-
+          run_url="${GITHUB_SERVER_URL}/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          gh api --silent "repos/${REPOSITORY}/statuses/${STATUS_HEAD_OID}" \
+            --raw-field 'context=Apply packaging files' \
+            --raw-field "state=${STATUS}" \
+            --raw-field "target_url=${run_url}"
