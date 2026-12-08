@@ -1,8 +1,8 @@
-authd (0.7.2+git261207+1671+59d91bc8) tenacious; urgency=medium
+authd (0.7.2+git261208+1679+53e71aee) tenacious; urgency=medium
 
-  * Github build. Run id: 47733178182. Run number: 1671.
+  * Github build. Run id: 48120991748. Run number: 1679.
 
- -- dependabot <49699333+dependabot@users.noreply.github.com>  Mon, 07 Dec 2026 02:08:57 +0000
+ -- dependabot <49699333+dependabot@users.noreply.github.com>  Tue, 08 Dec 2026 17:42:00 +0000
 
 authd (0.7.2) stonking; urgency=medium
 
