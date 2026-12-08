@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.63"
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 authors = ["Sean McArthur <sean@seanmonstar.com>"]
 build = false
 include = [
@@ -131,7 +131,7 @@ optional = true
 default-features = false
 
 [dependencies.h2]
-version = "0.4.14"
+version = "0.4.16"
 optional = true
 
 [dependencies.http]
@@ -284,7 +284,6 @@ multiple_inherent_impl = "allow"
 multiple_unsafe_ops_per_block = "allow"
 must_use_candidate = "allow"
 needless_bool = "allow"
-needless_pass_by_value = "allow"
 new_without_default = "allow"
 panic_in_result_fn = "allow"
 pattern_type_mismatch = "allow"
