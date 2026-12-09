@@ -59,7 +59,7 @@ an invalid configuration and the broker fails to start. See
    passwordless sign-in has no separate MFA step. Security-key challenges,
    including PIN entry when required, are completed locally on the machine.
 4. **Local password setup**: When the user authenticated without a password,
-   authd asks them to create a local password on first login. Only a salted
+   authd asks them to create a local password. Only a salted
    hash of this password is stored for subsequent offline logins.
 
 A FIDO2 challenge may refer to a passkey that is not available on this

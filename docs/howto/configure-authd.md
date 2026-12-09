@@ -522,7 +522,7 @@ to Entra ID password authentication if the account supports it.
 ```{admonition} Local password after a passwordless login
 :class: note
 Users who log in without entering their Entra ID password are asked to create a
-local password at the end of their first login. Only a salted hash of
+local password. Only a salted hash of
 this password is stored for subsequent offline logins.
 ```
 
