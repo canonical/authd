@@ -25,6 +25,8 @@
         <arg type="s" direction="in" name="authenticationModeName"/>
         <arg type="a{ss}" direction="out"  name="uiLayoutInfo"/>
     </method>
+    <!-- On "denied", data is JSON with string "message" and optional
+         "code": "permission-denied" for terminal policy or account denials. -->
     <method name="IsAuthenticated">
         <arg type="s" direction="in" name="sessionID"/>
         <arg type="s" direction="in" name="authenticationData"/>

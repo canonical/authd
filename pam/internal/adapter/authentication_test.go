@@ -3,6 +3,7 @@ package adapter
 import (
 	"testing"
 
+	"github.com/canonical/authd/internal/brokers/auth"
 	"github.com/canonical/authd/internal/brokers/layouts"
 	"github.com/canonical/authd/internal/brokers/layouts/entries"
 	"github.com/canonical/authd/internal/proto/authd"
@@ -141,4 +142,85 @@ func TestFormModelLocksInputOnSubmission(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, updatedForm.submitting)
 	require.Equal(t, "password", entry.Value())
+}
+
+func TestParseAuthMessage(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		access  string
+		data    string
+		want    authMessage
+		wantErr bool
+	}{
+		"Legacy_denial": {
+			access: auth.Denied,
+			data:   `{"message":"Access denied"}`,
+			want:   authMessage{message: "Access denied"},
+		},
+		"Policy_denial": {
+			access: auth.Denied,
+			data:   `{"message":"Account disabled","code":"permission-denied"}`,
+			want:   authMessage{message: "Account disabled", code: auth.DenialCodePermissionDenied},
+		},
+		"Invalid_code_does_not_replace_the_denial": {
+			access: auth.Denied,
+			data:   `{"message":"Access denied","code":true}`,
+			want:   authMessage{message: "Access denied"},
+		},
+		"Code_does_not_replace_the_required_message_field": {
+			access:  auth.Denied,
+			data:    `{"code":"permission-denied"}`,
+			wantErr: true,
+		},
+		"Granted_notice_with_userinfo": {
+			access: auth.Granted,
+			data:   `{"userinfo":{"name":"user"},"message":"Welcome"}`,
+			want:   authMessage{message: "Welcome"},
+		},
+		"Empty_payload": {
+			access: auth.Denied,
+			data:   "",
+			want:   authMessage{},
+		},
+		"Empty_json_object": {
+			access: auth.Denied,
+			data:   "{}",
+			want:   authMessage{},
+		},
+		"Non_string_message_on_denial_fails": {
+			access:  auth.Denied,
+			data:    `{"message":123,"code":"permission-denied"}`,
+			wantErr: true,
+		},
+		"Invalid_json_on_granted_is_ignored": {
+			access: auth.Granted,
+			data:   "not-json",
+			want:   authMessage{},
+		},
+		"Non_string_message_on_granted_is_ignored": {
+			access: auth.Granted,
+			data:   `{"message":123}`,
+			want:   authMessage{},
+		},
+		"Code_on_granted_does_not_hide_notice": {
+			access: auth.Granted,
+			data:   `{"message":"Welcome","code":"permission-denied"}`,
+			want:   authMessage{message: "Welcome", code: auth.DenialCodePermissionDenied},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			reply, err := parseAuthMessage(tc.access, tc.data)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, reply)
+		})
+	}
 }
