@@ -123,7 +123,7 @@ asan_internal_check_failure() {
         [ -e "${f}" ] || continue
         if grep -qF "AddressSanitizer:" "${f}"; then
             found_asan_error=1
-            if grep -F "AddressSanitizer:" "${f}" | grep -qvF "CHECK failed"; then
+            if grep -F "AddressSanitizer:" "${f}" | grep -vF "CHECK failed" >/dev/null; then
                 return 1
             fi
         fi

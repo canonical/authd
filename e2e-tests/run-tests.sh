@@ -243,7 +243,7 @@ if [[ "${BROKER}" != "authd-msentraid" ]]; then
 fi
 
 # Launch the domain if it's not already running, so that we can get its VNC port
-if ! virsh domstate "${VM_NAME}" | grep -q '^running'; then
+if ! virsh domstate "${VM_NAME}" | grep '^running' >/dev/null; then
     # For some reason, when using external snapshot and the host was rebooted,
     # `virsh start` fails with a permission denied error.
     # Reverting to a snapshot first fixes this (and since it's a live snapshot,

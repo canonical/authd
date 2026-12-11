@@ -168,7 +168,7 @@ function cloud_init_finished() {
 
 function cloud_init_successful() {
     local image=$1
-    if ! sudo guestfish --ro -a "${image}" -i cat /var/lib/cloud/data/result.json | grep -q '"errors": \[\]'; then
+    if ! sudo guestfish --ro -a "${image}" -i cat /var/lib/cloud/data/result.json | grep '"errors": \[\]' >/dev/null; then
         # Print the result.json to show the errors
         sudo guestfish --ro -a "${image}" -i cat /var/lib/cloud/data/result.json
         return 1
@@ -193,7 +193,7 @@ if [ "${FORCE:-}" = true ]; then
 
     # Destroy and undefine the VM if it exists
     if virsh dominfo "${VM_NAME}" &> /dev/null; then
-        if virsh domstate "${VM_NAME}" | grep -q '^running'; then
+        if virsh domstate "${VM_NAME}" | grep '^running' >/dev/null; then
             virsh destroy "${VM_NAME}"
         fi
         virsh undefine "${VM_NAME}" --snapshots-metadata
@@ -299,14 +299,14 @@ else
 fi
 
 # Attach the cloud-init ISO
-if ! virsh domblklist "${VM_NAME}" | grep -q "seed.iso"; then
+if ! virsh domblklist "${VM_NAME}" | grep "seed.iso" >/dev/null; then
     virsh attach-disk "${VM_NAME}" "${CLOUD_INIT_ISO}" vdb --targetbus virtio --type disk --mode readonly --config
 else
     echo "Cloud-init ISO already attached to VM: ${VM_NAME}"
 fi
 
 # Ensure the VM is shut off before proceeding
-if virsh domstate "${VM_NAME}" | grep -q '^running'; then
+if virsh domstate "${VM_NAME}" | grep '^running' >/dev/null; then
     virsh destroy "${VM_NAME}"
 fi
 
