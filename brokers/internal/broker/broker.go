@@ -39,7 +39,7 @@ const (
 	// LatestAPIVersion is the latest API version supported by the broker. It should be incremented when a non backward
 	// compatible change is made to the API.
 	// Note: Remember to also bump the LatestAPIVersion in internal/brokers/dbusbroker.go.
-	LatestAPIVersion uint = 3
+	LatestAPIVersion uint = 4
 
 	maxAuthAttempts               = 3
 	maxRequestDuration            = 5 * time.Second
@@ -107,8 +107,9 @@ type Broker struct {
 }
 
 type session struct {
-	username   string
-	providerID string // stable provider identifier; empty until learned via auth or cache migration
+	username     string
+	unixUsername string // existing account name supplied by authd; empty for new accounts
+	providerID   string // stable provider identifier; empty until learned via auth or cache migration
 	// Keep the expected identity even when its cache directory is missing.
 	expectedProviderID string
 	lang               string
@@ -169,6 +170,9 @@ func (s *session) hasBoundProviderID(providerID string) bool {
 // verifyAuthenticatedIdentity permits a provider username change only when
 // the provider ID was already bound to this session.
 func (b *Broker) verifyAuthenticatedIdentity(session *session, userInfo info.User) error {
+	if session.expectedProviderID != "" && userInfo.ProviderID == "" {
+		return fmt.Errorf("%w for %q; contact your administrator", errProviderIDMismatch, session.username)
+	}
 	if err := session.verifyProviderID(userInfo.ProviderID); err != nil {
 		return err
 	}
@@ -907,6 +911,12 @@ func (b *Broker) userDataDir(basePath string) (string, error) {
 // identifier from authd's database. It binds the session to that identity and is
 // used to locate the provider ID-keyed cache directory.
 func (b *Broker) NewSession(username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
+	return b.NewSessionForUser(username, lang, mode, providerID, "")
+}
+
+// NewSessionForUser starts a session with the existing Unix account name supplied
+// by authd. An empty unixUsername means no existing account was selected.
+func (b *Broker) NewSessionForUser(username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
 	if username == "" {
 		return "", "", errors.New("username is required")
 	}
@@ -914,6 +924,7 @@ func (b *Broker) NewSession(username, lang, mode, providerID string) (sessionID,
 	sessionID = uuid.New().String()
 	s := session{
 		username:           username,
+		unixUsername:       unixUsername,
 		expectedProviderID: providerID,
 		lang:               lang,
 		mode:               mode,
@@ -1872,6 +1883,16 @@ func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword s
 	}
 
 	flow, challengeInfo, err := initiate(authOpts)
+	var mfaErr *himmelblau.MFAError
+	if errors.As(err, &mfaErr) && mfaErr.IsMFAUserNotFound() && ctx.Err() == nil &&
+		session.expectedProviderID != "" && strings.Contains(session.unixUsername, "@") &&
+		b.provider.NormalizeUsername(session.username) != b.provider.NormalizeUsername(session.unixUsername) {
+		// A provider rename back to the Unix name can leave the stored alias stale.
+		// Keep the expected provider ID so the fallback cannot change accounts.
+		log.Noticef(context.Background(), "Provider username %q was not found; retrying the bound account's Unix name %q", session.username, session.unixUsername)
+		session.username = session.unixUsername
+		flow, challengeInfo, err = initiate(authOpts)
+	}
 	if err != nil && !passwordSubmitted && b.fido != nil {
 		var mfaErr *himmelblau.MFAError
 		if errors.As(err, &mfaErr) && (mfaErr.IsMFAPasswordRequired() || mfaErr.IsMFADAGFallbackDisabled()) && ctx.Err() == nil {

@@ -82,4 +82,8 @@ func TestNewSessionRejectsUntrustedProviderID(t *testing.T) {
 	_, _, dbusErr := iface.NewSession("", "owner", "en", "login", "attacker-id")
 	require.NotNil(t, dbusErr)
 	require.Equal(t, dbusAccessDeniedErrorName, dbusErr.Name)
+	ifaceV4 := InterfaceV4{Interface: &iface}
+	_, _, dbusErr = ifaceV4.NewSession("", "provider-name", "en", "login", "", "owner")
+	require.NotNil(t, dbusErr)
+	require.Equal(t, dbusAccessDeniedErrorName, dbusErr.Name, "even an ID-less Unix-name binding requires root")
 }
