@@ -3785,6 +3785,7 @@ func TestIsAuthenticatedEntraMFAWaitFallbackAppliesToReturningPasswordlessLogins
 
 	username := "test-user@email.com"
 	mfaAuthInfo := generateCachedInfo(t, tokenOptions{username: username, issuer: defaultIssuerURL})
+	mfaAuthInfo.Token.RefreshToken = "new-refresh-token"
 	provider := &mockDeviceRegistrationFailProvider{
 		mockEntraAuthProvider: &mockEntraAuthProvider{
 			MockProvider: &testutils.MockProvider{},
@@ -3809,14 +3810,14 @@ func TestIsAuthenticatedEntraMFAWaitFallbackAppliesToReturningPasswordlessLogins
 		registerDevice:        true,
 	})
 
-	sessionID, _ := newSessionForTests(t, b, username, sessionmode.Login)
+	sessionID, key := newSessionForTests(t, b, username, sessionmode.Login)
 	// State left behind by the first fallback login: a cached token without
 	// device registration data and a local password.
 	generateAndStoreCachedInfo(t,
 		tokenOptions{username: username, issuer: defaultIssuerURL, obtainedViaEntraAuth: true},
 		b.TokenPathForSession(sessionID))
 	require.NoError(t,
-		password.HashAndStorePassword("password", b.PasswordFilepathForSession(sessionID)),
+		password.HashAndStorePassword("old-password", b.PasswordFilepathForSession(sessionID)),
 		"Setup: storing the local password should succeed")
 
 	updateAuthModes(t, b, sessionID, authmodes.EntraAuth)
@@ -3828,8 +3829,32 @@ func TestIsAuthenticatedEntraMFAWaitFallbackAppliesToReturningPasswordlessLogins
 	updateAuthModes(t, b, sessionID, authmodes.EntraMFAWait)
 	access, _, err = b.IsAuthenticated(sessionID, "{}")
 	require.NoError(t, err)
-	require.Equal(t, broker.AuthGranted, access,
-		"a returning passwordless login whose cached token has no device data must keep using the app-only Graph fallback when registration fails again")
+	require.Equal(t, broker.AuthNext, access,
+		"a returning passwordless login must prompt for a local password after using the app-only Graph fallback")
+	requireAuthModes(t, b, sessionID, authmodes.NewPassword)
+
+	passwordPath := b.PasswordFilepathForSession(sessionID)
+	matches, err := password.CheckPassword("old-password", passwordPath)
+	require.NoError(t, err)
+	require.True(t, matches, "the old password should stay valid until the new password is saved")
+
+	_, err = b.SelectAuthenticationMode(sessionID, authmodes.NewPassword)
+	require.NoError(t, err)
+	newPasswordData := fmt.Sprintf(`{"%s":"%s"}`, broker.AuthDataSecret, encryptSecret(t, "new-password", key))
+	access, _, err = b.IsAuthenticated(sessionID, newPasswordData)
+	require.NoError(t, err)
+	require.Equal(t, broker.AuthGranted, access)
+
+	matches, err = password.CheckPassword("old-password", passwordPath)
+	require.NoError(t, err)
+	require.False(t, matches, "the old password should stop working after the reset")
+	matches, err = password.CheckPassword("new-password", passwordPath)
+	require.NoError(t, err)
+	require.True(t, matches, "the new password should work after the reset")
+
+	cached, err := token.LoadAuthInfo(b.TokenPathForSession(sessionID))
+	require.NoError(t, err)
+	require.Equal(t, mfaAuthInfo.Token.RefreshToken, cached.Token.RefreshToken)
 }
 
 func TestIsAuthenticatedEntraAuthDeniedWhenInitialGroupFetchFails(t *testing.T) {
