@@ -22,8 +22,9 @@ Test login after upgrading authd and broker
     ...    A device-code login creates the user database entry and broker cache.
     ...    The test checks setup and logs in with the cached local password, then
     ...    upgrades the broker and authd with supported gnome-shell packages. It
-    ...    checks login, home path, and ownership again. The single-component tests
-    ...    help identify which upgrade caused a failure.
+    ...    checks that authd is active and restarted when its version changes,
+    ...    then checks login, home path, and ownership again. The single-component
+    ...    tests help identify which upgrade caused a failure.
 
     # Log in with local user
     Log In
@@ -43,8 +44,10 @@ Test login after upgrading authd and broker
     Close Focused Window
 
     Update Broker
-    Update Authd    skip_if_authd_stable_ppa_is_unavailable=${True}
+    ${previous_invocation} =    Get Active Authd Service Invocation ID
+    ${transaction_output} =    Update Authd    skip_if_authd_stable_ppa_is_unavailable=${True}
 
+    Check Authd Restarted    ${previous_invocation}    ${transaction_output}
     Log Authd Package Policies
 
     # Log in with remote user with local password after upgrading
