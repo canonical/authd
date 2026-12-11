@@ -617,7 +617,7 @@ func (p *Provider) fetchUserGroups(token *jwt.Token, msgraphHost string) ([]info
 	// Check if the token has the GroupMember.Read.All scope
 	if !slices.Contains(scopes, "GroupMember.Read.All") {
 		msg := "Error: the Microsoft Entra ID app is missing the GroupMember.Read.All permission"
-		return nil, &providerErrors.ForDisplayError{Message: msg}
+		return nil, &providerErrors.ForDisplayError{Message: msg, PolicyDenial: true}
 	}
 
 	client, err := newGraphServiceClient(token, msgraphHost)

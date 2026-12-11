@@ -214,7 +214,8 @@ func TestGetGroups(t *testing.T) {
 
 		groupEndpointHandler http.HandlerFunc
 
-		wantErr bool
+		wantErr          bool
+		wantPolicyDenial bool
 	}{
 		"Successfully_get_groups":                               {},
 		"Successfully_get_groups_with_local_groups":             {groupEndpointHandler: localGroupHandler},
@@ -223,7 +224,7 @@ func TestGetGroups(t *testing.T) {
 		"Successfully_get_groups_with_acquired_access_token":    {acquireAccessToken: true},
 
 		"Error_when_msgraph_host_is_invalid":             {providerMetadata: map[string]any{"msgraph_host": "invalid"}, wantErr: true},
-		"Error_when_token_does_not_have_required_scopes": {tokenScopes: []string{"not the required scopes"}, wantErr: true},
+		"Error_when_token_does_not_have_required_scopes": {tokenScopes: []string{"not the required scopes"}, wantPolicyDenial: true},
 		"Error_when_getting_user_groups_fails":           {groupEndpointHandler: errorGroupHandler, wantErr: true},
 		"Error_when_group_is_missing_id":                 {groupEndpointHandler: missingIDGroupHandler, wantErr: true},
 		"Error_when_group_is_missing_display_name":       {groupEndpointHandler: missingDisplayNameGroupHandler, wantErr: true},
@@ -264,6 +265,12 @@ func TestGetGroups(t *testing.T) {
 				deviceRegistrationData,
 				tc.acquireAccessToken,
 			)
+			if tc.wantPolicyDenial {
+				var displayErr *providerErrors.ForDisplayError
+				require.ErrorAs(t, err, &displayErr)
+				require.True(t, displayErr.PolicyDenial)
+				return
+			}
 			if tc.wantErr {
 				require.Error(t, err, "GetUserInfo should return an error")
 				return

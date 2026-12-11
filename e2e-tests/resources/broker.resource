@@ -60,13 +60,16 @@ Regenerate QR Code
     Match Text    ${DEVICE_URL}    15
 
 Continue Log In With Remote User: Authenticate In External Browser
+    ${user_code} =    Get Device Code From Screen
+    Browser.Login    ${user_code}    ${SUITE_OUTPUT_DIR}
+
+Get Device Code From Screen
     # Wait until the verification URL is displayed.
     Match Text    ${DEVICE_URL}
     # The code can be rendered separately from its label, so wait until the
     # actual code is available before starting the browser login.
     ${user_code} =    Wait Until Keyword Succeeds    30s    1s    Extract Device Code
-
-    Browser.Login    ${user_code}    ${SUITE_OUTPUT_DIR}
+    RETURN    ${user_code}
 
 Extract Device Code
     ${text} =    Read Text
