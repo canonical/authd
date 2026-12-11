@@ -22,7 +22,8 @@ Test login after upgrading authd and broker
     ...    A device-code login creates the user database entry and broker cache.
     ...    The test checks setup and logs in with the cached local password, then
     ...    upgrades the broker and authd with supported gnome-shell packages. It
-    ...    checks login, home path, and ownership again. The single-component tests
+    ...    checks that authd is functional, then checks login, home path, and
+    ...    ownership again. The single-component tests
     ...    help identify which upgrade caused a failure.
 
     # Log in with local user
@@ -46,6 +47,7 @@ Test login after upgrading authd and broker
     Update Authd    skip_if_authd_stable_ppa_is_unavailable=${True}
 
     Log Authd Package Policies
+    Check Authd Is Functional
 
     # Log in with remote user with local password after upgrading
     Open Terminal

@@ -18,6 +18,22 @@ Get Authd Descriptor Count
     ${count} =    SSH.Execute    systemctl show authd.service -p NFileDescriptorStore --value
     RETURN    ${count}
 
+Get Active Authd Service Invocation ID
+    SSH.Execute    systemctl is-active authd.socket
+    ${output} =    SSH.Execute    systemctl show authd.service -p ActiveState -p InvocationID
+    ${properties} =    Evaluate    dict(line.split("=", 1) for line in $output.splitlines())
+    Should Be Equal    ${properties}[ActiveState]    active    authd.service is not active
+    Should Not Be Empty    ${properties}[InvocationID]    authd.service has no invocation ID
+    RETURN    ${properties}[InvocationID]
+
+Connect To Authd Socket
+    SSH.Execute
+    ...    python3 -c "import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect('/run/authd.sock'); s.close()"
+
+Check Authd Is Functional
+    Get Active Authd Service Invocation ID
+    Connect To Authd Socket
+
 Wait For Authd Descriptor Count
     [Arguments]    ${expected}
     Wait Until Keyword Succeeds    30s    1s    Check Authd Descriptor Count    ${expected}

@@ -716,18 +716,29 @@ if [ -n "${AUTHD_DEB:-}" ]; then
 fi
 $SSH apt-get full-upgrade -y
 
+AUTHD_REINSTALL_DIR=/var/lib/authd-e2e
+$SSH install -d "${AUTHD_REINSTALL_DIR}"
+AUTHD_PACKAGE_MODE=apt
 if [ -n "${AUTHD_DEB:-}" ]; then
-    "${SCP}" "${AUTHD_DEB}" "/home/ubuntu/$(basename "${AUTHD_DEB}")"
+    AUTHD_PACKAGE_MODE=local
+    "${SCP}" "${AUTHD_DEB}" "${AUTHD_REINSTALL_DIR}/authd.deb"
     $SSH bash -euo pipefail -s <<-EOF
 		apt-mark unhold authd 2>/dev/null || true
-		apt-get install -y --allow-downgrades "/home/ubuntu/$(basename "${AUTHD_DEB}")"
+		apt-get install -y --allow-downgrades "${AUTHD_REINSTALL_DIR}/authd.deb"
 	EOF
     configure_local_authd_policy
     verify_local_authd
 else
-    $SSH apt-get install -y --allow-downgrades authd
+    $SSH bash -euo pipefail -s <<-EOF
+		cd "${AUTHD_REINSTALL_DIR}"
+		rm -f authd_*.deb
+		apt-get download authd
+		mv authd_*.deb authd.deb
+		apt-get install -y --allow-downgrades ./authd.deb
+	EOF
     verify_authd_source "${SYSTEM_APT_POLICY_SOURCES[@]}" "${AUTHD_APT_SOURCES[@]}"
 fi
+$SSH "printf '%s|%s|%s\n' '${AUTHD_PACKAGE_MODE}' '${APT_SOURCE}' '${AUTHD_APT_SOURCE}' > '${AUTHD_REINSTALL_DIR}/apt-sources'"
 
 # Configure the PAM module to be verbose as well
 $SSH bash -euo pipefail -s <<-EOF
