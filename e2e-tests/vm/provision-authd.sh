@@ -390,6 +390,12 @@ function install_broker() {
     reboot_system
 }
 
+# A mirror can drop package versions still listed in the VM's APT indexes.
+function full_upgrade() {
+    retry --times 3 --delay 5 -- "$SSH" -- \
+        "apt-get update --error-on=any && apt-get full-upgrade -y"
+}
+
 function add_apt_source() {
     local apt_source="$1"
 
@@ -645,7 +651,7 @@ else
         if [ -n "${APT_SOURCE_BASE:-}" ]; then
             configure_apt_policy "${APT_SOURCE_BASE}" "${STABLE_AUTHD_SOURCE}"
             $SSH apt-get install -y authd
-            $SSH apt-get full-upgrade -y
+            full_upgrade
         else
             configure_authd_only_policy "${STABLE_AUTHD_SOURCE}"
             $SSH apt-get install -y authd
@@ -714,7 +720,7 @@ if [ -n "${AUTHD_DEB:-}" ]; then
 		fi
 	EOF
 fi
-$SSH apt-get full-upgrade -y
+full_upgrade
 
 if [ -n "${AUTHD_DEB:-}" ]; then
     "${SCP}" "${AUTHD_DEB}" "/home/ubuntu/$(basename "${AUTHD_DEB}")"
