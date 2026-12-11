@@ -196,8 +196,8 @@ entra_auth = false
 			args: []any{"invalid/../user", ""}, wantErrorName: "org.freedesktop.DBus.Error.Failed",
 		},
 		{
-			name: "v3 encodes provider ID path characters", method: "com.ubuntu.authd.Broker3.DeleteUser",
-			args: []any{username, "invalid/../provider-id"}, deletedCacheKeys: []string{username},
+			name: "v3 rejects invalid provider ID", method: "com.ubuntu.authd.Broker3.DeleteUser",
+			args: []any{username, "invalid/../provider-id"}, wantErrorName: "org.freedesktop.DBus.Error.Failed",
 		},
 	}
 	issuerDir := filepath.Join(dataDir, strings.ReplaceAll(strings.TrimPrefix(defaultIssuerURL, "http://"), ":", "_"))

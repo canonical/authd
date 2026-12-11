@@ -131,6 +131,7 @@ type session struct {
 	// Data to pass from one request to another.
 	deviceAuthResponse        *oauth2.DeviceAuthResponse
 	authInfo                  *token.AuthCachedInfo
+	authInfoHasFreshIdentity  bool // for the new-password step
 	mfaFlowActive             *himmelblau.MFAFlowState
 	mfaChallengeInfo          *himmelblau.MFAChallengeInfo
 	entraAuthPasswordHash     string // pre-computed hash (not plaintext) for offline use
@@ -279,7 +280,7 @@ func (b *Broker) populateAuthInfo(ctx context.Context, session *session, t *oaut
 		return nil, AuthDenied, errorMessageForDisplay(err, "Could not get user info")
 	}
 
-	if !b.userNameIsAllowed(authInfo.UserInfo.Name) {
+	if !b.authenticatedUserIsAllowed(authInfo.UserInfo) {
 		log.Warning(context.Background(), b.userNotAllowedLogMsg(authInfo.UserInfo.Name))
 		return nil, AuthDenied, errorMessage{Message: "Authentication failure: user not allowed in broker configuration"}
 	}
@@ -319,6 +320,18 @@ func NewBrokers(cfg Config, apiInterfaces []string) ([]*Broker, error) {
 	cfg, err := loadBrokerConfig(cfg, configProvider)
 	if err != nil {
 		return nil, err
+	}
+
+	// Share the owner state and its lock even when no configuration file was
+	// loaded, so all interfaces see the same owner.
+	if cfg.ownerMutex == nil {
+		cfg.ownerMutex = &sync.RWMutex{}
+	}
+	if cfg.ownerState == nil {
+		cfg.ownerState = &ownerState{
+			owner:                 cfg.owner,
+			firstUserBecomesOwner: cfg.firstUserBecomesOwner,
+		}
 	}
 
 	brokers := make([]*Broker, 0, len(apiInterfaces))
@@ -1670,7 +1683,7 @@ func (b *Broker) deviceAuth(ctx context.Context, session *session) (string, isAu
 
 	// Store the auth info in the session so that we can use it when handling the
 	// next IsAuthenticated call for the new password mode.
-	session.authInfo = authInfo
+	session.authInfo, session.authInfoHasFreshIdentity = authInfo, true
 	session.nextAuthModes = []string{authmodes.NewPassword}
 
 	return AuthNext, nil
@@ -1701,11 +1714,12 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 	if session.mode == sessionmode.ChangePassword || session.mode == sessionmode.ChangePasswordOld {
 		// Store the auth info in the session so that we can use it when handling the
 		// next IsAuthenticated call for the new password mode.
-		session.authInfo = authInfo
+		session.authInfo, session.authInfoHasFreshIdentity = authInfo, false
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
 	}
 
+	var freshProviderIdentity bool
 	// Refresh the token on every online login (even if it has not expired) to
 	// re-verify the account with the provider. This refresh is also the live
 	// disabled/revoked-user check. Tokens obtained via the Entra auth flow are issued by the
@@ -1724,8 +1738,9 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		log.Debugf(context.Background(), "Starting token refresh for user %q", session.username)
 		if authInfo.ObtainedViaEntraAuth {
 			authInfo, err = b.refreshEntraToken(ctx, session, authInfo)
+			freshProviderIdentity = err == nil
 		} else {
-			authInfo, err = b.refreshToken(ctx, session, authInfo)
+			authInfo, freshProviderIdentity, err = b.refreshToken(ctx, session, authInfo)
 		}
 		if err == nil {
 			log.Debugf(context.Background(), "Successfully refreshed token for user %q", session.username)
@@ -1808,7 +1823,7 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		return access, data
 	}
 
-	return b.finishAuth(session, authInfo)
+	return b.finishAuth(session, authInfo, freshProviderIdentity)
 }
 
 func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword string) (string, isAuthenticatedDataResponse) {
@@ -1843,7 +1858,7 @@ func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword s
 		}
 		return AuthDenied, unexpectedErrMsg("could not load cached token")
 	}
-	session.authInfo = cachedAuthInfo
+	session.authInfo, session.authInfoHasFreshIdentity = cachedAuthInfo, false
 
 	// Existing device registration data for the Entra auth flow (from the cached info).
 	deviceRegistrationData := b.cachedDeviceRegistrationData(session)
@@ -2640,12 +2655,12 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 	// keep working; an existing local password stays valid, so returning
 	// users are not asked to redefine one on every login.
 	if session.entraAuthPasswordHash == "" && !passwordFileExists(*session) {
-		session.authInfo = authInfo
+		session.authInfo, session.authInfoHasFreshIdentity = authInfo, true
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
 	}
 
-	access, data = b.finishAuth(session, authInfo)
+	access, data = b.finishAuth(session, authInfo, true)
 	if access != AuthGranted {
 		return access, data
 	}
@@ -2811,21 +2826,18 @@ func bypassesPasswordMethod(method string) bool {
 	return method == "AccessPass"
 }
 
-func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (string, isAuthenticatedDataResponse) {
+func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo, freshProviderIdentity bool) (string, isAuthenticatedDataResponse) {
 	if err := b.verifyAuthenticatedIdentity(session, authInfo.UserInfo); err != nil {
 		log.Error(context.Background(), err.Error())
 		return AuthDenied, errorMessageForDisplay(err, accountIdentityChangedMessage)
 	}
-	if b.cfg.shouldRegisterOwner() {
-		if err := b.cfg.registerOwner(b.cfg.ConfigFile, authInfo.UserInfo.Name); err != nil {
-			// The user is not allowed if we fail to create the owner-autoregistration file.
-			// Otherwise the owner might change if the broker is restarted.
-			log.Errorf(context.Background(), "Failed to assign the owner role: %v", err)
-			return AuthDenied, unexpectedErrMsg("failed to assign the owner role")
-		}
+	if err := b.cfg.registerOwnerIfNeeded(b.cfg.ConfigFile, authInfo.UserInfo.Name, authInfo.UserInfo.ProviderID, freshProviderIdentity); err != nil {
+		// Deny if owner registration cannot survive a broker restart.
+		log.Errorf(context.Background(), "Failed to assign the owner role: %v", err)
+		return AuthDenied, unexpectedErrMsg("failed to assign the owner role")
 	}
 
-	if !b.userNameIsAllowed(authInfo.UserInfo.Name) {
+	if !b.authenticatedUserIsAllowed(authInfo.UserInfo) {
 		log.Warning(context.Background(), b.userNotAllowedLogMsg(authInfo.UserInfo.Name))
 		return AuthDenied, errorMessage{Message: "Authentication failure: user not allowed in broker configuration"}
 	}
@@ -2842,7 +2854,7 @@ func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (s
 			existingGroups[name] = struct{}{}
 		}
 	}
-	if b.isOwner(authInfo.UserInfo.Name) {
+	if b.isOwner(authInfo.UserInfo.Name, authInfo.UserInfo.ProviderID) {
 		for _, name := range b.cfg.ownerExtraGroups {
 			if _, exists := existingGroups[name]; !exists {
 				log.Debugf(context.Background(), "Adding owner extra group %q", name)
@@ -2914,17 +2926,19 @@ func (b *Broker) newPassword(session *session, secret string) (string, isAuthent
 		return AuthDenied, unexpectedErrMsg("failed to store password")
 	}
 
-	return b.finishAuth(session, authInfo)
+	return b.finishAuth(session, authInfo, session.authInfoHasFreshIdentity)
 }
 
-// userNameIsAllowed checks whether the user's username is allowed to access the machine.
-func (b *Broker) userNameIsAllowed(userName string) bool {
-	return b.cfg.userNameIsAllowed(b.provider.NormalizeUsername(userName))
+func (b *Broker) authenticatedUserIsAllowed(userInfo info.User) bool {
+	return b.cfg.userNameIsAllowed(b.provider.NormalizeUsername(userInfo.Name), userInfo.ProviderID)
 }
 
 // isOwner returns true if the user is the owner of the machine.
-func (b *Broker) isOwner(userName string) bool {
-	return b.cfg.owner == b.provider.NormalizeUsername(userName)
+func (b *Broker) isOwner(userName, providerID string) bool {
+	b.cfg.ownerMutex.RLock()
+	defer b.cfg.ownerMutex.RUnlock()
+
+	return b.cfg.isOwnerLocked(userName, providerID)
 }
 
 func (b *Broker) userNotAllowedLogMsg(userName string) string {
@@ -3194,8 +3208,8 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 	return oldToken, nil
 }
 
-// refreshToken refreshes the OAuth2 token and returns the updated AuthCachedInfo.
-func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, error) {
+// refreshToken refreshes the OAuth2 token and reports whether the user info came from fresh claims.
+func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, bool, error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, maxRequestDuration)
 	defer cancel()
 	// Build a token carrying only the refresh token, like refreshEntraToken
@@ -3204,7 +3218,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 	// actually expired, without mutating the caller's cached oldToken.
 	oauthToken, err := session.oauth2Config.TokenSource(timeoutCtx, &oauth2.Token{RefreshToken: oldToken.Token.RefreshToken}).Token()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	refreshed := *oldToken
 	tokenCopy := *oldToken.Token
@@ -3222,6 +3236,9 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 	// Update the raw ID token. Treat an absent, null, or empty id_token the same:
 	// keep the cached one rather than storing an empty value.
 	rawIDToken, _ := oauthToken.Extra("id_token").(string)
+	// With no ID token at all, getUserInfo uses the fresh access token to fetch claims.
+	// Re-verifying a cached ID token, on the other hand, does not make its claims fresh.
+	freshProviderIdentity := rawIDToken != "" || oldToken.RawIDToken == ""
 	if rawIDToken == "" {
 		log.Debug(context.Background(), "refreshed token does not contain an ID token, keeping the old one")
 		rawIDToken = oldToken.RawIDToken
@@ -3245,7 +3262,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 		if !errors.Is(err, errProviderIDMismatch) {
 			cacheRotatedToken("user info refresh failure")
 		}
-		return oldToken, err
+		return oldToken, false, err
 	}
 	if t.UserInfo.Gecos == "" {
 		t.UserInfo.Gecos = oldToken.UserInfo.Gecos
@@ -3253,7 +3270,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 
 	t.UserInfo.Groups = oldToken.UserInfo.Groups
 
-	return t, nil
+	return t, freshProviderIdentity, nil
 }
 
 // getUserInfo verifies and parses the raw ID token and returns the user info from it.
