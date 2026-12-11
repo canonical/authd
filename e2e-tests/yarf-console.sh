@@ -186,7 +186,7 @@ export VM_NAME RELEASE
 # what run-tests.sh does at the start of each test. If the VM is already running
 # we leave it as-is, so you can attach the console to a state you've set up by
 # hand or left behind from a previous (failed) test run.
-if ! virsh domstate "${VM_NAME}" | grep -q '^running'; then
+if ! virsh domstate "${VM_NAME}" | grep '^running' >/dev/null; then
     virsh snapshot-revert "${VM_NAME}" "${BROKER}-installed"
 fi
 VNC_PORT=$(virsh vncdisplay "${VM_NAME}" | cut -d':' -f2)

@@ -8,7 +8,7 @@ CARGO_C_X86_64_SHA256=debde8114216946e3f48cd8ec0c92e79734ec728baacd73e99d2889b56
 
 cargo_c_bin="${CARGO_HOME:-${HOME}/.cargo}/bin/cargo-cbuild"
 if [ -x "${cargo_c_bin}" ] \
-  && "${cargo_c_bin}" --version | grep -qF "cargo-c ${CARGO_C_VERSION}+"; then
+  && "${cargo_c_bin}" --version | grep -F "cargo-c ${CARGO_C_VERSION}+" >/dev/null; then
   echo "cargo-c ${CARGO_C_VERSION} is already installed, skipping download"
   exit 0
 fi
