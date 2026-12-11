@@ -1320,10 +1320,15 @@ func (b *Broker) generateUILayout(session *session, authModeID string) (map[stri
 		}
 
 	case authmodes.EntraMFACode:
+		mfaCodeLabel := "Enter your MFA code"
+		if info := session.mfaChallengeInfo; info != nil &&
+			info.Method == "EmailOTP" && info.Message != "" {
+			mfaCodeLabel = info.Message
+		}
 		uiLayout = map[string]string{
 			"type":  "form",
 			"entry": "chars",
-			"label": "Enter your MFA code",
+			"label": mfaCodeLabel,
 		}
 
 	case authmodes.EntraAuthFido:
@@ -2655,14 +2660,14 @@ func isFIDOMethod(method string) bool {
 // notification or answer a phone call.
 //
 // Method identifiers and their UX are derived from libhimmelblau's
-// auth.rs MFA branch (third_party/libhimmelblau/src/auth.rs around L3340-L3360):
-//   - AccessPass, PhoneAppOTP, OneWaySMS, ConsolidatedTelephony → user types a code (prompt)
+// native_mfa_method_is_eligible allowlist and MFA prompt match in auth.rs:
+//   - AccessPass, PhoneAppOTP, OneWaySMS, ConsolidatedTelephony, EmailOTP → user types a code (prompt)
 //   - PhoneAppNotification, CompanionAppsNotification → push approval (no prompt)
 //   - TwoWayVoiceMobile, TwoWayVoiceAlternateMobile, TwoWayVoiceOffice → answer a phone call (no prompt)
 //   - FidoKey → handled separately via isFIDOMethod
 func isPromptMethod(method string) bool {
 	switch method {
-	case "AccessPass", "PhoneAppOTP", "OneWaySMS", "ConsolidatedTelephony":
+	case "AccessPass", "PhoneAppOTP", "OneWaySMS", "ConsolidatedTelephony", "EmailOTP":
 		return true
 	}
 	return false
