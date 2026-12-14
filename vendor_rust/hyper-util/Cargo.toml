@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 authors = ["Sean McArthur <sean@seanmonstar.com>"]
 build = false
 autolib = false
@@ -46,7 +46,6 @@ rustdoc-args = [
 ]
 
 [features]
-__internal_happy_eyeballs_tests = []
 client = [
     "hyper/client",
     "dep:tracing",
@@ -55,16 +54,17 @@ client = [
 ]
 client-legacy = [
     "client",
-    "tokio/net",
-    "dep:socket2",
     "tokio/sync",
-    "dep:libc",
     "dep:futures-util",
     "dep:httparse",
+    "dep:sync_wrapper",
+    "dep:libc",
+    "dep:socket2",
 ]
 client-pool = [
     "client",
     "dep:futures-util",
+    "dep:slab",
     "dep:tower-layer",
     "tokio/sync",
 ]
@@ -153,9 +153,27 @@ required-features = [
     "server-auto",
 ]
 
+[[example]]
+name = "single_threaded_server"
+path = "examples/single_threaded_server.rs"
+required-features = [
+    "server",
+    "http1",
+    "http2",
+    "tokio",
+]
+
 [[test]]
-name = "legacy_client"
-path = "tests/legacy_client.rs"
+name = "legacy_client_connection_regression"
+path = "tests/legacy_client_connection_regression.rs"
+
+[[test]]
+name = "legacy_client_http1"
+path = "tests/legacy_client_http1.rs"
+
+[[test]]
+name = "legacy_client_http2"
+path = "tests/legacy_client_http2.rs"
 
 [[test]]
 name = "proxy"
@@ -194,10 +212,6 @@ version = "1.9.0"
 version = "2.9"
 optional = true
 
-[dependencies.libc]
-version = "0.2"
-optional = true
-
 [dependencies.percent-encoding]
 version = "2.3"
 optional = true
@@ -205,13 +219,16 @@ optional = true
 [dependencies.pin-project-lite]
 version = "0.2.4"
 
-[dependencies.socket2]
-version = "0.6"
-features = ["all"]
+[dependencies.slab]
+version = "0.4.4"
+optional = true
+
+[dependencies.sync_wrapper]
+version = "1"
 optional = true
 
 [dependencies.tokio]
-version = "1.13"
+version = "1.49"
 optional = true
 default-features = false
 
@@ -278,10 +295,25 @@ default-features = false
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies.pnet_datalink]
 version = "0.35.0"
 
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.libc]
+version = "0.2"
+optional = true
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.socket2]
+version = "0.6"
+features = ["all"]
+optional = true
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.tokio]
+version = "1.49"
+features = ["net"]
+optional = true
+default-features = false
+
 [target.'cfg(target_os = "macos")'.dependencies.system-configuration]
-version = "0.7"
+version = "0.8"
 optional = true
 
 [target."cfg(windows)".dependencies.windows-registry]
-version = ">=0.3, <0.7"
+version = ">=0.3, <0.102"
 optional = true

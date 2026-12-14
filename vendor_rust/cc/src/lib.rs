@@ -584,6 +584,7 @@ fn push_if_new(emitted: &Mutex<Vec<Box<str>>>, value: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Build {
     include_directories: Vec<Arc<Path>>,
+    external_include_directories: Vec<Arc<Path>>,
     definitions: Vec<(Arc<str>, Option<Arc<str>>)>,
     objects: Vec<Arc<Path>>,
     flags: Vec<BuildFlag>,
@@ -737,6 +738,7 @@ impl Build {
     pub fn new() -> Build {
         Build {
             include_directories: Vec::new(),
+            external_include_directories: Vec::new(),
             definitions: Vec::new(),
             objects: Vec::new(),
             flags: Vec::new(),
@@ -803,6 +805,30 @@ impl Build {
     /// ```
     pub fn include<P: AsRef<Path>>(&mut self, dir: P) -> &mut Build {
         self.include_directories.push(dir.as_ref().into());
+        self
+    }
+
+    /// Add a directory containing external headers, suppressing their warnings
+    /// where supported by the compiler.
+    ///
+    /// This uses `-isystem` with GCC, Clang, and CUDA, and `-imsvc` with clang-cl.
+    /// With MSVC it uses `/external:I` and `/external:W0` when the compiler
+    /// supports `/external:W0` without `/experimental:external` (Visual Studio
+    /// 2019 version 16.10 or later). Older MSVC versions fall back to a normal
+    /// include directory, without suppressing warnings.
+    ///
+    /// Compiler options such as `-Wsystem-headers` can enable warnings in these
+    /// headers again. This does not suppress all possible diagnostics.
+    /// MSVC assembly files use a normal include directory.
+    ///
+    /// ```no_run
+    /// cc::Build::new()
+    ///     .file("src/foo.c")
+    ///     .include_external("vendor/include")
+    ///     .compile("foo");
+    /// ```
+    pub fn include_external<P: AsRef<Path>>(&mut self, dir: P) -> &mut Build {
+        self.external_include_directories.push(dir.as_ref().into());
         self
     }
 
@@ -3024,6 +3050,34 @@ impl Build {
             cmd.push_arg_str("-I");
             cmd.args.push(directory.as_os_str().into());
         }
+        if !self.external_include_directories.is_empty() {
+            let include_flag = if cmd.cuda {
+                "-isystem"
+            } else if cmd.is_like_clang_cl() {
+                "-imsvc"
+            } else if cmd.is_like_msvc() {
+                if self
+                    .is_flag_supported_inner(
+                        OsStr::new("-external:W0"),
+                        &cmd,
+                        &target,
+                        &mut flag_support_key,
+                    )
+                    .unwrap_or(false)
+                {
+                    cmd.push_arg_str("-external:W0");
+                    "-external:I"
+                } else {
+                    "-I"
+                }
+            } else {
+                "-isystem"
+            };
+            for directory in &self.external_include_directories {
+                cmd.push_arg_str(include_flag);
+                cmd.args.push(directory.as_os_str().into());
+            }
+        }
         if self.warnings_into_errors {
             let warnings_to_errors_flag = cmd.family.warnings_to_errors_flag().into();
             cmd.push_cc_arg(warnings_to_errors_flag);
@@ -3966,7 +4020,11 @@ impl Build {
         }
         cmd.args.extend(args.into_iter().map(OsString::from));
         cmd.push_arg_str("-nologo"); // undocumented, yet working with armasm[64]
-        for directory in self.include_directories.iter() {
+        for directory in self
+            .include_directories
+            .iter()
+            .chain(&self.external_include_directories)
+        {
             cmd.push_arg_str("-I");
             cmd.args.push(directory.as_os_str().into());
         }
@@ -4062,9 +4120,8 @@ impl Build {
         // create on the first iteration instead of appending.
         let _ = fs::remove_file(dst);
 
-        // Add objects to the archive in limited-length batches. This helps keep
-        // the length of the command line within a reasonable length to avoid
-        // blowing system limits on limiting platforms like Windows.
+        // Keep archive command lines short using a command file for known
+        // Windows librarians, or limited-length batches for other tools.
         //
         // Optimistically try the `D` (deterministic) ar modifier, which zeros
         // out timestamps, UIDs, and GIDs. If the archiver doesn't support it,
@@ -4072,28 +4129,68 @@ impl Build {
         // (`None` -> haven't probed yet)
         let mut deterministic_ar: Option<bool> = None;
 
-        let mut objs = objs
-            .chain(self.objects.iter().map(core::ops::Deref::deref))
-            .peekable();
+        let objs = objs.chain(self.objects.iter().map(core::ops::Deref::deref));
 
         // libtool can't add to an existing library, so it gets every object
         // in one call instead of in batches. See `assemble_libtool`.
-        let libtool = is_libtool(&self.try_get_archiver_and_flags()?.1);
+        let (_, program, _, any_args) = self.try_get_archiver_and_flags()?;
+        let libtool = is_libtool(&program);
+        let target = self.get_target()?;
+        let is_llvm_ar = program.file_name().map_or(false, |name| {
+            name.to_string_lossy().contains_ignore_ascii_case("llvm-ar")
+        });
+        let msvc_lib = target.env == "msvc" && !is_llvm_ar;
+
+        // lib.exe and llvm-lib name each member by the path they are given.
+        // Use relative paths for objects in the output directory, and batch
+        // those same paths so the output directory prefix does not affect
+        // batch boundaries for these objects.
+        // User-supplied archiver arguments or relative executable paths may
+        // depend on the original working directory.
+        let archive_dir = dst.parent().filter(|dir| {
+            !libtool
+                && msvc_lib
+                && dir.is_absolute()
+                && !any_args
+                && (program.is_absolute() || program.components().count() == 1)
+        });
+        let archive_paths = match archive_dir {
+            Some(dir) => Some((dir, env::current_dir()?)),
+            None => None,
+        };
+        let archive_paths = archive_paths
+            .as_ref()
+            .map(|(dir, current_dir)| (*dir, current_dir.as_path()));
+
         let mut libtool_objs = Vec::new();
         if libtool {
             libtool_objs.extend(objs);
             self.assemble_libtool(dst, &libtool_objs)?;
         } else {
+            let mut objs = objs.map(|obj| Self::archive_object_arg(obj, archive_paths));
+            let mut buffered = Vec::new();
+            if msvc_lib && supports_msvc_response_files(&program, dst) {
+                buffered.extend(objs.by_ref());
+            }
+            let response_file = use_msvc_response_file(&program, dst, &buffered);
+            // Keep other archivers streaming through the bounded batches.
+            let mut objs = buffered.into_iter().chain(objs).peekable();
             let mut batch = Vec::new();
             while objs.peek().is_some() {
-                let mut remaining_len = 4000;
+                let mut remaining_len = if response_file { usize::MAX } else { 4000 };
                 while let Some(path) =
                     objs.next_if(|peek| batch.is_empty() || peek.as_os_str().len() <= remaining_len)
                 {
-                    batch.push(path);
                     remaining_len = remaining_len.saturating_sub(path.as_os_str().len());
+                    batch.push(path);
                 }
-                self.assemble_progressive(dst, &batch, &mut deterministic_ar)?;
+                self.assemble_progressive(
+                    dst,
+                    &batch,
+                    &mut deterministic_ar,
+                    msvc_lib,
+                    archive_dir,
+                )?;
                 batch.clear();
             }
         }
@@ -4112,11 +4209,16 @@ impl Build {
                 objs.push(&dlink);
                 self.assemble_libtool(dst, &objs)?;
             } else {
-                self.assemble_progressive(dst, &[dlink.as_path()], &mut deterministic_ar)?;
+                self.assemble_progressive(
+                    dst,
+                    &[Self::archive_object_arg(&dlink, archive_paths)],
+                    &mut deterministic_ar,
+                    msvc_lib,
+                    archive_dir,
+                )?;
             }
         }
 
-        let target = self.get_target()?;
         if target.env == "msvc" {
             // The Rust compiler will look for libfoo.a and foo.lib, but the
             // MSVC linker will also be passed foo.lib, so be sure that both
@@ -4169,19 +4271,39 @@ impl Build {
         Ok(())
     }
 
+    fn archive_object_arg<'a>(
+        obj: &'a Path,
+        archive_paths: Option<(&Path, &Path)>,
+    ) -> Cow<'a, Path> {
+        if let Some((dir, current_dir)) = archive_paths {
+            if let Ok(relative) = obj.strip_prefix(dir) {
+                return Cow::Borrowed(relative);
+            }
+            // A relative object that exists from the current directory
+            // is passed by its absolute path. Any other name is passed
+            // as given, so the archiver looks for it in the folder it
+            // runs in and then along LIB, where it finds system libraries
+            // such as Ole32.lib.
+            if obj.is_relative() && obj.exists() {
+                return Cow::Owned(current_dir.join(obj));
+            }
+        }
+
+        Cow::Borrowed(obj)
+    }
+
     fn assemble_progressive(
         &self,
         dst: &Path,
-        objs: &[&Path],
+        objs: &[Cow<'_, Path>],
         deterministic_ar: &mut Option<bool>,
+        msvc_lib: bool,
+        archive_dir: Option<&Path>,
     ) -> Result<(), Error> {
-        let target = self.get_target()?;
+        let (mut cmd, program, any_flags, _) = self.try_get_archiver_and_flags()?;
+        let object_args = objs.iter().map(|obj| obj.as_os_str());
 
-        let (mut cmd, program, any_flags, any_args) = self.try_get_archiver_and_flags()?;
-        let is_llvm_ar = program.file_name().map_or(false, |name| {
-            name.to_string_lossy().contains_ignore_ascii_case("llvm-ar")
-        });
-        if target.env == "msvc" && !is_llvm_ar {
+        if msvc_lib {
             // NOTE: -out: here is an I/O flag, and so must be included even if $ARFLAGS/ar_flag is
             // in use. -nologo on the other hand is just a regular flag, and one that we'll skip if
             // the caller has explicitly dictated the flags they want. See
@@ -4197,37 +4319,14 @@ impl Build {
             if dst.exists() {
                 cmd.arg(dst);
             }
-            // lib.exe and llvm-lib name each member by the path they are given,
-            // so absolute paths would put the location of the build into the
-            // archive. Run the archiver in the folder of the library, where cc
-            // writes the objects, and pass them relative to it. Arguments from
-            // `AR`, `ARFLAGS` or `ar_flag` and an archiver given by a relative
-            // path may name files relative to the current directory, so they
-            // keep it.
-            let dir = dst.parent().filter(|dir| {
-                dir.is_absolute()
-                    && !any_args
-                    && (program.is_absolute() || program.components().count() == 1)
-            });
-            if let Some(dir) = dir {
-                let current_dir = env::current_dir()?;
+            if let Some(dir) = archive_dir {
                 cmd.current_dir(dir);
-                for obj in objs {
-                    match obj.strip_prefix(dir) {
-                        Ok(relative) => cmd.arg(relative),
-                        // A relative object that exists from the current
-                        // directory is passed by its absolute path. Any other
-                        // name is passed as given, so the archiver looks for it
-                        // in the folder it runs in and then along `LIB`, where it
-                        // finds system libraries such as `Ole32.lib`.
-                        Err(_) if obj.is_relative() && obj.exists() => {
-                            cmd.arg(current_dir.join(obj))
-                        }
-                        Err(_) => cmd.arg(obj),
-                    };
-                }
+            }
+            if use_msvc_response_file(&program, dst, objs) {
+                #[cfg(windows)]
+                cmd.arg(write_msvc_response_file(dst, objs)?);
             } else {
-                cmd.args(objs);
+                cmd.args(object_args.clone());
             }
             run(&mut cmd, &self.cargo_output)?;
         } else {
@@ -4260,22 +4359,31 @@ impl Build {
             // dictate. See https://github.com/rust-lang/cc-rs/pull/763 for further discussion.
             match *deterministic_ar {
                 Some(false) => {
-                    run(cmd.arg("cq").arg(dst).args(objs), &self.cargo_output)?;
+                    run(
+                        cmd.arg("cq").arg(dst).args(object_args.clone()),
+                        &self.cargo_output,
+                    )?;
                 }
                 Some(true) => {
-                    run(cmd.arg("cqD").arg(dst).args(objs), &self.cargo_output)?;
+                    run(
+                        cmd.arg("cqD").arg(dst).args(object_args.clone()),
+                        &self.cargo_output,
+                    )?;
                 }
                 None => {
                     // Probe: try `D` and remember the result for later batches.
-                    if run_silent_on_error(cmd.arg("cqD").arg(dst).args(objs), &self.cargo_output)
-                        .is_ok()
+                    if run_silent_on_error(
+                        cmd.arg("cqD").arg(dst).args(object_args.clone()),
+                        &self.cargo_output,
+                    )
+                    .is_ok()
                     {
                         *deterministic_ar = Some(true);
                     } else {
                         *deterministic_ar = Some(false);
                         let (mut cmd, ..) = self.try_get_archiver_and_flags()?;
                         cmd.env("ZERO_AR_DATE", "1");
-                        run(cmd.arg("cq").arg(dst).args(objs), &self.cargo_output)?;
+                        run(cmd.arg("cq").arg(dst).args(object_args), &self.cargo_output)?;
                     }
                 }
             }
@@ -4509,26 +4617,26 @@ impl Build {
             })
             .or_else(|| {
                 if target.os == "emscripten" {
-                    let tool = if self.cpp { "em++" } else { "emcc" };
-                    // Windows uses bat file so we have to be a bit more specific
-                    if cfg!(windows) {
-                        let mut t = Tool::with_family(
-                            PathBuf::from("cmd"),
-                            ToolFamily::Clang { zig_cc: false },
-                            self.env.inherited().clone(),
-                        );
-                        t.push_arg_str("/c");
-                        t.args.push(format!("{tool}.bat").into());
-                        Some(t)
-                    } else {
-                        Some(Tool::new(
-                            PathBuf::from(tool),
+                    let (program, bat) = self.em_which(if self.cpp { "em++" } else { "emcc" });
+                    Some(match bat {
+                        Some(bat) => {
+                            let mut t = Tool::with_family(
+                                program,
+                                ToolFamily::Clang { zig_cc: false },
+                                self.env.inherited().clone(),
+                            );
+                            t.push_arg_str("/c");
+                            t.args.push(bat.into());
+                            t
+                        }
+                        None => Tool::new(
+                            program,
                             &self.env,
                             &self.build_cache.cached_compiler_family,
                             &self.cargo_output,
                             out_dir,
-                        ))
-                    }
+                        ),
+                    })
                 } else {
                     None
                 }
@@ -5054,16 +5162,16 @@ impl Build {
             })
             .or_else(|| {
                 if target.os == "emscripten" {
-                    // Windows use bat files so we have to be a bit more specific
-                    if cfg!(windows) {
-                        let mut cmd = self.cmd("cmd");
-                        name = format!("em{tool}.bat").into();
-                        cmd.arg("/c").arg(&name);
-                        Some(cmd)
-                    } else {
-                        name = format!("em{tool}").into();
-                        Some(self.cmd(&name))
-                    }
+                    let (program, bat) = self.em_which(&format!("em{tool}"));
+                    let mut cmd = self.cmd(&program);
+                    name = match bat {
+                        Some(bat) => {
+                            cmd.arg("/c").arg(&bat);
+                            bat.into()
+                        }
+                        None => program,
+                    };
+                    Some(cmd)
                 } else if target.arch == "wasm32" || target.arch == "wasm64" {
                     // Formally speaking one should be able to use this approach,
                     // parsing -print-search-dirs output, to cover all clang targets,
@@ -6020,6 +6128,19 @@ impl Build {
             .count()
     }
 
+    /// The program that runs Emscripten's `tool`, such as `emcc`, and the
+    /// batch file it runs, if any. On Windows, newer Emscripten releases
+    /// have executables, and older ones batch files, which `cmd /c` runs.
+    fn em_which(&self, tool: &str) -> (PathBuf, Option<String>) {
+        if !cfg!(windows) {
+            return (PathBuf::from(tool), None);
+        }
+        match self.which(Path::new(&format!("{tool}.exe")), None) {
+            Some(exe) => (exe, None),
+            None => (PathBuf::from("cmd"), Some(format!("{tool}.bat"))),
+        }
+    }
+
     fn which(&self, tool: &Path, path_entries: Option<&OsStr>) -> Option<PathBuf> {
         // Loop through PATH entries searching for the |tool|.
         let find_exe_in_path = |path_entries: &OsStr| -> Option<PathBuf> {
@@ -6319,6 +6440,106 @@ fn is_libtool(archiver: &Path) -> bool {
     archiver.file_name().map_or(false, |name| {
         name.to_string_lossy().contains_ignore_ascii_case("libtool")
     })
+}
+
+/// Only known Windows librarians use this format. In particular, an MSVC
+/// target can also use llvm-ar or a custom wrapper with different syntax.
+fn supports_msvc_response_files(program: &Path, dst: &Path) -> bool {
+    if !program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map_or(false, |name| {
+            ["lib", "lib.exe", "llvm-lib", "llvm-lib.exe"]
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        })
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Component;
+
+        // LIB cannot open a command file whose path reaches MAX_PATH, even
+        // when the archive itself still fits. Include the .rsp suffix and the
+        // working directory for relative output paths, counting UTF-16 units.
+        // An absolute dst is passed unchanged even when the child changes cwd.
+        let full_path = if dst.is_absolute() {
+            Cow::Borrowed(dst)
+        } else {
+            // Drive-relative and rooted paths need per-drive resolution;
+            // conservatively keep batching rather than guessing their length.
+            if dst
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+            {
+                return false;
+            }
+            match env::current_dir() {
+                Ok(dir) => Cow::Owned(dir.join(dst)),
+                Err(_) => return false,
+            }
+        };
+        full_path
+            .as_os_str()
+            .encode_wide()
+            .count()
+            .saturating_add(4)
+            < 260
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dst;
+        false
+    }
+}
+
+fn use_msvc_response_file(program: &Path, dst: &Path, objs: &[Cow<'_, Path>]) -> bool {
+    supports_msvc_response_files(program, dst)
+        && objs.iter().fold(0usize, |len, obj| {
+            len.saturating_add(obj.as_os_str().len())
+        }) > 4000
+        // Keep explicit @files on the command line: LIB doesn't support
+        // nested command files. Also retain the usual diagnostics for paths
+        // containing characters that can't be represented in this list.
+        && objs.iter().all(|obj| {
+            let path = obj.to_string_lossy();
+            !path.starts_with('@') && !path.contains(['"', '\r', '\n'])
+        })
+}
+
+#[cfg(windows)]
+fn write_msvc_response_file(dst: &Path, objs: &[Cow<'_, Path>]) -> Result<OsString, Error> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // LIB reads unmarked text using the current code page, which loses some
+    // Unicode filenames. A UTF-16 BOM also works with llvm-lib. Keep OsStr's
+    // code units intact, including non-Unicode Windows paths.
+    let mut contents = vec![0xff, 0xfe];
+    for obj in objs {
+        let path: Vec<_> = obj.as_os_str().encode_wide().collect();
+        let trailing_slashes = path
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b'\\' as u16)
+            .count();
+        // Quote even paths without spaces: a semicolon starts a comment in
+        // a LIB command file. Double trailing slashes before the closing quote.
+        for unit in std::iter::once(b'"' as u16)
+            .chain(path)
+            .chain(std::iter::repeat(b'\\' as u16).take(trailing_slashes))
+            .chain([b'"' as u16, b'\r' as u16, b'\n' as u16])
+        {
+            contents.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let mut path = dst.as_os_str().to_owned();
+    path.push(".rsp");
+    fs::write(Path::new(&path), contents)?;
+    let mut arg = OsString::from("@");
+    arg.push(path);
+    Ok(arg)
 }
 
 // FIXME: Use parsed target.

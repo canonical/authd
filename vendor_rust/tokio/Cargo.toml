@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.85"
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 authors = ["Tokio Contributors <team@tokio.rs>"]
 build = false
 autolib = false
@@ -969,7 +969,6 @@ version = "0.3.58"
 [target.'cfg(all(unix, not(target_os = "emscripten")))'.dev-dependencies.nix]
 version = "0.31.0"
 features = [
-    "aio",
     "fs",
     "socket",
 ]

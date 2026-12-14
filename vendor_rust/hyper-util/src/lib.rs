@@ -1,4 +1,5 @@
 #![deny(missing_docs)]
+#![deny(unused)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! Utilities for working with hyper.
@@ -21,7 +22,9 @@
 //!
 //! * `client`: Enable [`client`] interfaces.
 //! * `client-legacy`: Enable the legacy
-//!   [`Client`][crate::client::legacy::Client] implementation.
+//!   [`Client`][crate::client::legacy::Client] implementation. The built-in
+//!   `HttpConnector` is available with the `tokio` feature on targets other
+//!   than Wasm and Fuchsia.
 //! * `client-pool`: Enable [`client::pool`]. This submodule contains
 //!   interfaces for constructing connection pools.
 //! * `client-proxy`: Enable [`client::proxy`].
@@ -60,7 +63,6 @@
 
 #[cfg(feature = "client")]
 pub mod client;
-mod common;
 pub mod rt;
 #[cfg(feature = "server")]
 pub mod server;

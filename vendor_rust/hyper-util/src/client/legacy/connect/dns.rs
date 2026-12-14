@@ -21,7 +21,7 @@
 //! });
 //! ```
 use std::error::Error;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::task::{self, Poll};
@@ -30,6 +30,10 @@ use std::{fmt, io, vec};
 use tokio::task::JoinHandle;
 use tower_service::Service;
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 pub(super) use self::sealed::Resolve;
 
 /// A domain name to resolve into IP addresses.
@@ -179,6 +183,7 @@ pub(super) struct SocketAddrs {
     iter: vec::IntoIter<SocketAddr>,
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 impl SocketAddrs {
     pub(super) fn new(addrs: Vec<SocketAddr>) -> Self {
         SocketAddrs {
@@ -207,14 +212,28 @@ impl SocketAddrs {
         SocketAddrs::new(self.iter.filter(predicate).collect())
     }
 
+    pub(super) fn filter_by_local_address(
+        self,
+        local_addr_ipv4: Option<Ipv4Addr>,
+        local_addr_ipv6: Option<Ipv6Addr>,
+    ) -> SocketAddrs {
+        match (local_addr_ipv4, local_addr_ipv6) {
+            (Some(_), None) => self.filter(SocketAddr::is_ipv4),
+            (None, Some(_)) => self.filter(SocketAddr::is_ipv6),
+            _ => self,
+        }
+    }
+
     pub(super) fn split_by_preference(
         self,
         local_addr_ipv4: Option<Ipv4Addr>,
         local_addr_ipv6: Option<Ipv6Addr>,
     ) -> (SocketAddrs, SocketAddrs) {
         match (local_addr_ipv4, local_addr_ipv6) {
-            (Some(_), None) => (self.filter(SocketAddr::is_ipv4), SocketAddrs::new(vec![])),
-            (None, Some(_)) => (self.filter(SocketAddr::is_ipv6), SocketAddrs::new(vec![])),
+            (Some(_), None) | (None, Some(_)) => (
+                self.filter_by_local_address(local_addr_ipv4, local_addr_ipv6),
+                SocketAddrs::new(vec![]),
+            ),
             _ => {
                 let preferring_v6 = self
                     .iter
@@ -249,6 +268,7 @@ impl Iterator for SocketAddrs {
     }
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 mod sealed {
     use std::task::{self, Poll};
 
@@ -285,6 +305,7 @@ mod sealed {
     }
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 pub(super) async fn resolve<R>(resolver: &mut R, name: Name) -> Result<R::Addrs, R::Error>
 where
     R: Resolve,
@@ -293,7 +314,7 @@ where
     resolver.resolve(name).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "fuchsia"))))]
 mod tests {
     use super::*;
 

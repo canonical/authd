@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "tonic-build"
-version = "0.14.9"
+version = "0.14.10"
 authors = ["gRPC authors"]
 build = false
 autolib = false
@@ -24,7 +24,6 @@ autobenches = false
 description = """
 Codegen module of `tonic` gRPC implementation.
 """
-homepage = "https://github.com/grpc/grpc-rust"
 readme = "README.md"
 keywords = [
     "rpc",
@@ -56,16 +55,20 @@ name = "tonic_build"
 path = "src/lib.rs"
 
 [dependencies.prettyplease]
-version = "0.2"
+version = "0.2.35"
+default-features = false
 
 [dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.95"
+default-features = true
 
 [dependencies.quote]
-version = "1.0"
+version = "1.0.38"
+default-features = true
 
 [dependencies.syn]
-version = "2.0"
+version = "2.0.104"
+default-features = true
 
 [lints.clippy]
 uninlined_format_args = "deny"

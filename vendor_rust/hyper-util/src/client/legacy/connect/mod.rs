@@ -3,7 +3,8 @@
 //! This module contains:
 //!
 //! - A default [`HttpConnector`][] that does DNS resolution and establishes
-//!   connections over TCP.
+//!   connections over TCP. This connector is available with the `tokio`
+//!   feature on targets other than Wasm and Fuchsia.
 //! - Types to build custom connectors.
 //!
 //! # Connectors
@@ -72,12 +73,18 @@ use std::{
 
 use ::http::Extensions;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 pub use self::http::{HttpConnector, HttpInfo};
 
 #[cfg(feature = "tokio")]
 pub mod dns;
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 mod http;
 
 pub mod proxy;
@@ -132,6 +139,7 @@ impl PoisonPill {
         self.poisoned.store(true, Ordering::Relaxed)
     }
 
+    #[cfg(any(feature = "http1", feature = "http2"))]
     pub(crate) fn poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Relaxed)
     }
@@ -224,6 +232,7 @@ impl Connected {
 
     // Don't public expose that `Connected` is `Clone`, unsure if we want to
     // keep that contract...
+    #[cfg(any(feature = "http1", feature = "http2"))]
     pub(super) fn clone(&self) -> Connected {
         Connected {
             alpn: self.alpn,
