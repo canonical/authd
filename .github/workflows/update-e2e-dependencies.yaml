@@ -1,9 +1,9 @@
-name: Update E2E Python dependencies
+name: Update uv and E2E Python dependencies
 
 on:
   schedule:
-    # Match the former Dependabot schedule.
-    - cron: '0 9 * * 4'
+    # Every Monday at 02:00 UTC.
+    - cron: '0 2 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -22,6 +22,37 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+
+      - name: Update the pinned uv release
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_FILE: .github/uv-requirements.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version=$(gh api repos/astral-sh/uv/releases/latest --jq '.tag_name | ltrimstr("v")')
+
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Latest uv release has an unexpected version tag: ${version}" >&2
+            exit 1
+          fi
+
+          current_requirement=$(<"${VERSION_FILE}")
+          if [[ ! "${current_requirement}" =~ ^uv==([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Expected one exact uv version in ${VERSION_FILE}" >&2
+            exit 1
+          fi
+          current_version="${BASH_REMATCH[1]}"
+
+          if [[ "${version}" != "${current_version}" ]]; then
+            printf 'uv==%s\n' "${version}" > "${VERSION_FILE}"
+          else
+            echo "No uv update is needed (latest version: ${version})"
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
       - name: Fetch YARF
         run: git submodule update --init --depth=1 e2e-tests/.yarf
@@ -45,13 +76,16 @@ jobs:
           python e2e-tests/update_dependencies.py --upgrade
 
       - name: Prepare pull request body
+        env:
+          UV_VERSION: ${{ steps.update.outputs.version }}
         run: |
           {
-            printf '%s\n\n' 'Updates the E2E test and lint dependencies within their manifest requirements. YARF runtime versions stay locked, so YARF runtime fixes must arrive through an upstream update and a submodule bump.'
-            printf '%s\n\n' 'Dependency changes:'
+            printf '%s\n\n' 'Updates the E2E test and lint dependencies within the limits in their manifests. It also updates the pinned uv release when a newer stable release is available. YARF runtime versions stay locked. A runtime fix must come from an upstream YARF update and a submodule bump.'
+            printf '\n%s\n\n' 'Changed Python packages:'
             python e2e-tests/update_dependencies.py --summary "${RUNNER_TEMP}/uv.lock.before"
-            printf '\n%s\n\n' 'Validated in this workflow with `python -m unittest discover -s e2e-tests -p test_update_dependencies.py` and `python e2e-tests/update_dependencies.py --upgrade`.'
-            printf '%s\n\n' 'This PR was created with `GITHUB_TOKEN`, so its workflow runs wait for approval. Select **Approve workflows to run** in the merge box to run the CI checks and the E2E workflow.'
+            printf '\n%s\n\n' "Lock refreshed with uv ${UV_VERSION}"
+            printf '%s\n\n' 'Validated in this workflow with `python -m unittest discover -s e2e-tests -p test_update_dependencies.py` and `python e2e-tests/update_dependencies.py --upgrade`.'
+            printf '\n%s\n\n' 'This PR was created with `GITHUB_TOKEN`. Its workflow runs wait for approval. Select **Approve workflows to run** in the merge box to run the CI checks and the E2E workflow.'
           } > "${RUNNER_TEMP}/e2e-dependencies-pr-body.md"
 
       - name: Create pull request
@@ -60,8 +94,10 @@ jobs:
           branch: auto-update-e2e-dependencies
           delete-branch: true
           sign-commits: true
-          add-paths: e2e-tests/uv.lock
+          add-paths: |
+            .github/uv-requirements.txt
+            e2e-tests/uv.lock
           labels: dependencies,e2e-tests
-          commit-message: "deps(e2e): update test and lint dependencies"
-          title: "deps(e2e): update test and lint dependencies"
+          commit-message: "deps(e2e): update uv, test, and lint dependencies"
+          title: "deps(e2e): update uv, test, and lint dependencies"
           body-path: ${{ runner.temp }}/e2e-dependencies-pr-body.md
