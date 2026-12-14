@@ -11,9 +11,9 @@
 
 [package]
 edition = "2018"
-rust-version = "1.65.0"
+rust-version = "1.71.0"
 name = "tracing-core"
-version = "0.1.36"
+version = "0.1.37"
 authors = ["Tokio Contributors <team@tokio.rs>"]
 build = false
 autolib = false
@@ -61,7 +61,8 @@ default = [
     "std",
     "valuable?/std",
 ]
-std = ["once_cell"]
+once_cell = []
+std = []
 
 [lib]
 name = "tracing_core"
@@ -87,9 +88,7 @@ path = "tests/macros.rs"
 name = "missed_register_callsite"
 path = "tests/missed_register_callsite.rs"
 
-[dependencies.once_cell]
-version = "1.13.0"
-optional = true
+[dependencies]
 
 [target."cfg(tracing_unstable)".dependencies.valuable]
 version = "0.1.0"

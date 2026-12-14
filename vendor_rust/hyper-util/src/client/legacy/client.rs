@@ -17,15 +17,20 @@ use hyper::client::conn::TrySendError as ConnTrySendError;
 use hyper::header::{HOST, HeaderValue};
 use hyper::rt::Timer;
 use hyper::{Method, Request, Response, Uri, Version, body::Body};
+use sync_wrapper::SyncWrapper;
 use tracing::{debug, trace, warn};
 
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 use super::connect::HttpConnector;
 use super::connect::capture::CaptureConnectionExtension;
 use super::connect::{Alpn, Connect, Connected, Connection};
+use super::exec::Exec;
+use super::lazy::{Started as Lazy, lazy as hyper_lazy};
 use super::pool::{self, Ver};
-
-use crate::common::{Exec, Lazy, SyncWrapper, lazy as hyper_lazy, timer};
+use super::timer;
 
 type BoxSendFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -63,6 +68,7 @@ pub struct Error {
 #[derive(Debug)]
 enum ErrorKind {
     Canceled,
+    #[cfg(feature = "http1")]
     ChannelClosed,
     Connect,
     UserUnsupportedRequestMethod,
@@ -1504,7 +1510,7 @@ impl Builder {
     ///
     /// The default value is determined by the `h2` crate.
     ///
-    /// [`h2::client::Builder::max_concurrent_reset_streams`]: https://docs.rs/h2/client/struct.Builder.html#method.max_concurrent_reset_streams
+    /// [`h2::client::Builder::max_concurrent_reset_streams`]: https://docs.rs/h2/latest/h2/client/struct.Builder.html#method.max_concurrent_reset_streams
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_concurrent_reset_streams(&mut self, max: usize) -> &mut Self {
@@ -1544,11 +1550,14 @@ impl Builder {
 
     /// Provide a timer to be used for h2
     ///
-    /// See the documentation of [`h2::client::Builder::timer`] for more
+    /// See the documentation of [`hyper::client::conn::http2::Builder::timer`] for more
     /// details.
     ///
-    /// [`h2::client::Builder::timer`]: https://docs.rs/h2/client/struct.Builder.html#method.timer
-    pub fn timer<M>(&mut self, timer: M) -> &mut Self
+    /// [`hyper::client::conn::http2::Builder::timer`]: https://docs.rs/hyper/latest/hyper/client/conn/http2/struct.Builder.html#method.timer
+    pub fn timer<M>(
+        &mut self,
+        #[cfg_attr(not(feature = "http2"), allow(unused_variables))] timer: M,
+    ) -> &mut Self
     where
         M: Timer + Send + Sync + 'static,
     {
@@ -1610,7 +1619,10 @@ impl Builder {
     }
 
     /// Build a client with this configuration and the default `HttpConnector`.
-    #[cfg(feature = "tokio")]
+    #[cfg(all(
+        feature = "tokio",
+        not(any(target_family = "wasm", target_os = "fuchsia"))
+    ))]
     pub fn build_http<B>(&self) -> Client<HttpConnector, B>
     where
         B: Body + Send,
@@ -1706,6 +1718,7 @@ impl Error {
         e!(SendRequest, src)
     }
 
+    #[cfg(feature = "http1")]
     fn closed(src: hyper::Error) -> Self {
         e!(ChannelClosed, src)
     }

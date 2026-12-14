@@ -224,6 +224,15 @@ impl Domain {
     /// Domain for IPv6 communication, corresponding to `AF_INET6`.
     pub const IPV6: Domain = Domain(sys::AF_INET6);
 
+    /// Domain for IUCV socket communication, corresponding to `AF_IUCV`.
+    #[cfg(all(
+        feature = "all",
+        any(target_arch = "x86_64", target_arch = "s390x"),
+        not(windows),
+        target_env = "gnu"
+    ))]
+    pub const IUCV: Domain = Domain(sys::AF_IUCV);
+
     /// Domain for Unix socket communication, corresponding to `AF_UNIX`.
     #[cfg(not(target_os = "wasi"))]
     pub const UNIX: Domain = Domain(sys::AF_UNIX);
@@ -449,7 +458,7 @@ pub struct TcpKeepalive {
         target_os = "openbsd",
         target_os = "redox",
         target_os = "solaris",
-        target_os = "nto",
+        all(target_os = "nto", not(target_env = "nto71_iosock")),
         target_os = "espidf",
         target_os = "vita",
         target_os = "haiku",
@@ -460,7 +469,7 @@ pub struct TcpKeepalive {
         target_os = "openbsd",
         target_os = "redox",
         target_os = "solaris",
-        target_os = "nto",
+        all(target_os = "nto", not(target_env = "nto71_iosock")),
         target_os = "espidf",
         target_os = "vita",
         target_os = "haiku",
@@ -479,7 +488,7 @@ impl TcpKeepalive {
                 target_os = "openbsd",
                 target_os = "redox",
                 target_os = "solaris",
-                target_os = "nto",
+                all(target_os = "nto", not(target_env = "nto71_iosock")),
                 target_os = "espidf",
                 target_os = "vita",
                 target_os = "haiku",
@@ -490,7 +499,7 @@ impl TcpKeepalive {
                 target_os = "openbsd",
                 target_os = "redox",
                 target_os = "solaris",
-                target_os = "nto",
+                all(target_os = "nto", not(target_env = "nto71_iosock")),
                 target_os = "espidf",
                 target_os = "vita",
                 target_os = "haiku",
@@ -614,7 +623,10 @@ impl<'addr, 'bufs, 'control> MsgHdr<'addr, 'bufs, 'control> {
     /// Corresponds to setting `msg_name` and `msg_namelen` on Unix and `name`
     /// and `namelen` on Windows.
     pub fn with_addr(mut self, addr: &'addr SockAddr) -> Self {
-        sys::set_msghdr_name(&mut self.inner, addr);
+        // SAFETY: we're casting a const pointer to a mut pointer only to assign
+        // it, this type doesn't use the pointer mutably.
+        let len = addr.len(); // Get length first to not invalidate raw pointer.
+        sys::set_msghdr_name(&mut self.inner, addr.as_ptr().cast_mut(), len);
         self
     }
 
@@ -623,8 +635,9 @@ impl<'addr, 'bufs, 'control> MsgHdr<'addr, 'bufs, 'control> {
     /// Corresponds to setting `msg_iov` and `msg_iovlen` on Unix and `lpBuffers`
     /// and `dwBufferCount` on Windows.
     pub fn with_buffers(mut self, bufs: &'bufs [IoSlice<'_>]) -> Self {
+        let len = bufs.len(); // Get length first to not invalidate raw pointer.
         let ptr = bufs.as_ptr() as *mut _;
-        sys::set_msghdr_iov(&mut self.inner, ptr, bufs.len());
+        sys::set_msghdr_iov(&mut self.inner, ptr, len);
         self
     }
 
@@ -633,8 +646,9 @@ impl<'addr, 'bufs, 'control> MsgHdr<'addr, 'bufs, 'control> {
     /// Corresponds to setting `msg_control` and `msg_controllen` on Unix and
     /// `Control` on Windows.
     pub fn with_control(mut self, buf: &'control [u8]) -> Self {
+        let len = buf.len(); // Get length first to not invalidate raw pointer.
         let ptr = buf.as_ptr() as *mut _;
-        sys::set_msghdr_control(&mut self.inner, ptr, buf.len());
+        sys::set_msghdr_control(&mut self.inner, ptr, len);
         self
     }
 
@@ -689,9 +703,9 @@ impl<'addr, 'bufs, 'control> MsgHdrMut<'addr, 'bufs, 'control> {
     ///
     /// Corresponds to setting `msg_name` and `msg_namelen` on Unix and `name`
     /// and `namelen` on Windows.
-    #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn with_addr(mut self, addr: &'addr mut SockAddr) -> Self {
-        sys::set_msghdr_name(&mut self.inner, addr);
+        let len = addr.len(); // Get length first to not invalidate raw pointer.
+        sys::set_msghdr_name(&mut self.inner, addr.as_mut_ptr(), len);
         self
     }
 
@@ -700,7 +714,8 @@ impl<'addr, 'bufs, 'control> MsgHdrMut<'addr, 'bufs, 'control> {
     /// Corresponds to setting `msg_iov` and `msg_iovlen` on Unix and `lpBuffers`
     /// and `dwBufferCount` on Windows.
     pub fn with_buffers(mut self, bufs: &'bufs mut [MaybeUninitSlice<'_>]) -> Self {
-        sys::set_msghdr_iov(&mut self.inner, bufs.as_mut_ptr().cast(), bufs.len());
+        let len = bufs.len(); // Get length first to not invalidate raw pointer.
+        sys::set_msghdr_iov(&mut self.inner, bufs.as_mut_ptr().cast(), len);
         self
     }
 
@@ -709,7 +724,8 @@ impl<'addr, 'bufs, 'control> MsgHdrMut<'addr, 'bufs, 'control> {
     /// Corresponds to setting `msg_control` and `msg_controllen` on Unix and
     /// `Control` on Windows.
     pub fn with_control(mut self, buf: &'control mut [MaybeUninit<u8>]) -> Self {
-        sys::set_msghdr_control(&mut self.inner, buf.as_mut_ptr().cast(), buf.len());
+        let len = buf.len(); // Get length first to not invalidate raw pointer.
+        sys::set_msghdr_control(&mut self.inner, buf.as_mut_ptr().cast(), len);
         self
     }
 
@@ -737,3 +753,33 @@ impl<'name, 'bufs, 'control> fmt::Debug for MsgHdrMut<'name, 'bufs, 'control> {
 
 #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
 unsafe impl Send for MsgHdrMut<'_, '_, '_> {}
+
+#[test]
+#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+fn regression_673() {
+    // NOTE: ideally this would be moved into the tests directory, but at the
+    // time of writing Miri doesn't support recvmsg.
+
+    use std::mem::MaybeUninit;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use crate::sys::sockaddr;
+    use crate::{MaybeUninitSlice, SockAddr};
+
+    let mut addr = SockAddr::from(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 80));
+    let mut buf = [MaybeUninit::new(0); 8];
+    let mut bufs = [MaybeUninitSlice::new(&mut buf)];
+
+    let hdr = MsgHdrMut::new()
+        .with_addr(&mut addr)
+        .with_buffers(&mut bufs);
+
+    // Mimic what recvmsg(2) does, write to the address.
+    #[cfg(windows)]
+    let name = hdr.inner.name as *mut sockaddr;
+    #[cfg(not(windows))]
+    let name = hdr.inner.msg_name as *mut sockaddr;
+    unsafe { (*name).sa_family = 255 }; // Family.
+
+    assert_eq!(addr.family(), 255);
+}

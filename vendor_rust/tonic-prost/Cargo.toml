@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 authors = ["gRPC authors"]
 build = false
 autolib = false
@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Prost codec implementation for tonic"
-homepage = "https://github.com/grpc/grpc-rust"
 readme = "README.md"
 keywords = [
     "rpc",
@@ -51,27 +50,45 @@ name = "tonic_prost"
 path = "src/lib.rs"
 
 [dependencies.bytes]
-version = "1"
+version = "1.11.1"
+default-features = true
 
 [dependencies.prost]
-version = "0.14"
+version = "0.14.1"
+default-features = true
 
 [dependencies.tonic]
-version = "0.14.9"
+version = "0.14.10"
 default-features = false
 
 [dev-dependencies.http-body]
-version = "1"
+version = "1.0.1"
+default-features = false
 
 [dev-dependencies.http-body-util]
-version = "0.1"
+version = "0.1.2"
+default-features = false
 
 [dev-dependencies.tokio]
-version = "1"
+version = "1.48.0"
 features = [
     "macros",
     "rt-multi-thread",
 ]
+default-features = false
 
 [dev-dependencies.tokio-stream]
-version = "0.1"
+version = "0.1.18"
+default-features = true
+
+[lints.clippy]
+uninlined_format_args = "deny"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+unreachable_pub = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"

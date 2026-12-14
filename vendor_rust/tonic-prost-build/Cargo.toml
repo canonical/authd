@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "tonic-prost-build"
-version = "0.14.9"
+version = "0.14.10"
 authors = ["gRPC authors"]
 build = false
 autolib = false
@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Prost build integration for tonic"
-homepage = "https://github.com/grpc/grpc-rust"
 readme = "README.md"
 keywords = [
     "rpc",
@@ -60,30 +59,49 @@ name = "tonic_prost_build"
 path = "src/lib.rs"
 
 [dependencies.prettyplease]
-version = "0.2"
+version = "0.2.35"
+default-features = false
 
 [dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.95"
+default-features = true
 
 [dependencies.prost-build]
-version = "0.14"
+version = "0.14.1"
+default-features = true
 
 [dependencies.prost-types]
-version = "0.14"
+version = "0.14.1"
+default-features = true
 
 [dependencies.quote]
-version = "1.0"
+version = "1.0.38"
+default-features = true
 
 [dependencies.syn]
-version = "2.0"
+version = "2.0.104"
+default-features = true
 
 [dependencies.tempfile]
-version = "3.0"
+version = "3.27.0"
+default-features = true
 
 [dependencies.tonic-build]
-version = "0.14.9"
+version = "0.14.10"
 default-features = false
 
 [dev-dependencies.tonic]
-version = "0.14.9"
+version = "0.14.10"
 default-features = false
+
+[lints.clippy]
+uninlined_format_args = "deny"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+unreachable_pub = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
