@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/canonical/authd/internal/brokers/auth"
@@ -18,8 +19,73 @@ const (
 	gdmPollFrequency time.Duration = time.Millisecond * 16
 )
 
+// gdmConversationState is shared by all copies of a gdmModel. Bubble Tea
+// commands run in separate goroutines and capture a copy of the model, so a
+// bool field cannot be used to stop commands that have already been queued
+// (for example the Init sequence's requestUICapabilities).
+type gdmConversationState struct {
+	mu      sync.Mutex
+	stopped bool
+	active  int
+}
+
+func (s *gdmConversationState) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+// tryStart registers a new conversation unless the model has stopped. The
+// stopped check and the active count are updated under the same lock, so a
+// stop cannot slip between them.
+func (s *gdmConversationState) tryStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return false
+	}
+	s.active++
+	return true
+}
+
+func (s *gdmConversationState) done() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active--
+}
+
+func (s *gdmConversationState) stopAndWait() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+
+	// Returning while a conversation is still running makes the next PAM
+	// module re-enter the GDM conversation, which GDM does not expect and
+	// which aborts the session worker. Do not use a short timeout here: a
+	// slow but healthy shell can take longer than a second to answer. GDM
+	// sets the worker's D-Bus proxy timeout to G_MAXINT, so a shell that
+	// never answers will block the PAM module for a very long time; that is
+	// preferable to aborting the user's session, and the healthy-shell
+	// assumption is explicit.
+	waitStart := time.Now()
+	for {
+		s.mu.Lock()
+		active := s.active
+		s.mu.Unlock()
+		if active == 0 {
+			return
+		}
+		if time.Since(waitStart) > 5*time.Second {
+			log.Warning(context.TODO(), "Still waiting for GDM conversations to finish")
+			waitStart = time.Now()
+		}
+		time.Sleep(gdmPollFrequency + 1)
+	}
+}
+
 type gdmModel struct {
 	pamMTx pam.ModuleTransaction
+	state  *gdmConversationState
 
 	waitingAuth bool
 
@@ -84,6 +150,13 @@ func (m gdmModel) protoHello() tea.Cmd {
 
 func (m gdmModel) requestUICapabilities() tea.Cmd {
 	return func() tea.Msg {
+		if !m.startConversation() {
+			log.Debug(context.TODO(),
+				"GdmModel: not requesting UI capabilities, conversations are stopped")
+			return nil
+		}
+		defer m.endConversation()
+
 		res, err := gdm.SendRequestTyped[*gdm.ResponseData_UiLayoutCapabilities](m.pamMTx,
 			&gdm.RequestData_UiLayoutCapabilities{})
 		if err != nil {
@@ -100,11 +173,17 @@ func (m gdmModel) requestUICapabilities() tea.Cmd {
 }
 
 func (m gdmModel) pollGdm() tea.Cmd {
-	if m.conversationsStopped {
+	if m.isStopped() {
 		return nil
 	}
 
 	return func() tea.Msg {
+		if !m.startConversation() {
+			log.Debug(context.TODO(), "GdmModel: not polling GDM, conversations are stopped")
+			return nil
+		}
+		defer m.endConversation()
+
 		gdmPollResults, err := gdm.SendPoll(m.pamMTx)
 		if err != nil {
 			return pamError{
@@ -204,6 +283,26 @@ func (m gdmModel) handlePollResponse(gdmPollResults []*gdm.EventData) (gdmModel,
 	return m, tea.Sequence(commands...)
 }
 
+func (m gdmModel) isStopped() bool {
+	if m.state != nil {
+		return m.state.isStopped()
+	}
+	return m.conversationsStopped
+}
+
+func (m gdmModel) startConversation() bool {
+	if m.state == nil {
+		return !m.conversationsStopped
+	}
+	return m.state.tryStart()
+}
+
+func (m gdmModel) endConversation() {
+	if m.state != nil {
+		m.state.done()
+	}
+}
+
 func (m gdmModel) emitEvent(event gdm.Event) tea.Cmd {
 	return func() tea.Msg {
 		return m.emitEventSync(event)
@@ -211,6 +310,11 @@ func (m gdmModel) emitEvent(event gdm.Event) tea.Cmd {
 }
 
 func (m gdmModel) emitEventSync(event gdm.Event) tea.Msg {
+	if !m.startConversation() {
+		return nil
+	}
+	defer m.endConversation()
+
 	err := gdm.EmitEvent(m.pamMTx, event)
 	log.Debug(context.TODO(), "EventSend", event, "result", err)
 	if err != nil {
@@ -223,7 +327,7 @@ func (m gdmModel) emitEventSync(event gdm.Event) tea.Msg {
 }
 
 func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
-	if m.conversationsStopped {
+	if m.isStopped() {
 		return m, nil
 	}
 
@@ -348,6 +452,11 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 
 func (m gdmModel) changeStage(s proto.Stage) tea.Cmd {
 	return func() tea.Msg {
+		if !m.startConversation() {
+			return nil
+		}
+		defer m.endConversation()
+
 		_, err := gdm.SendRequest(m.pamMTx, &gdm.RequestData_ChangeStage{
 			ChangeStage: &gdm.Requests_ChangeStage{Stage: s},
 		})
@@ -368,23 +477,25 @@ func (m *gdmModel) stopConversations() {
 	}
 	m.stoppingConversations = true
 
-	// We're about to exit: let's ensure that all the messages have been processed.
-
-	wait := make(chan struct{})
-	go func() {
-		for {
-			time.Sleep(gdmPollFrequency + 1)
-			if !gdm.ConversationInProgress() {
-				break
+	// Mark the model as stopped and wait for in-flight conversations before
+	// returning. The state's tryStart() check and active count share a lock,
+	// so a command cannot start a new conversation between the stop and the
+	// wait. Returning while one is still running makes the next PAM module
+	// re-enter the GDM conversation, which GDM does not expect and which
+	// aborts the session worker.
+	if m.state != nil {
+		m.state.stopAndWait()
+	} else {
+		// Tests may construct a gdmModel without a shared state; fall back
+		// to the package-level conversation count.
+		waitStart := time.Now()
+		for gdm.ConversationInProgress() {
+			if time.Since(waitStart) > 5*time.Second {
+				log.Warning(context.TODO(), "Still waiting for GDM conversations to finish")
+				waitStart = time.Now()
 			}
+			time.Sleep(gdmPollFrequency + 1)
 		}
-		wait <- struct{}{}
-	}()
-
-	select {
-	case <-wait:
-	case <-time.After(time.Second):
-		log.Error(context.TODO(), "Failed waiting for GDM tasks completion")
 	}
 
 	m.conversationsStopped = true
