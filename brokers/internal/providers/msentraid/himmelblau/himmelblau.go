@@ -84,7 +84,7 @@ func brokerClientAppFor(clientID, tenantID string, data *DeviceRegistrationData)
 	}
 
 	authorityBaseURLMu.RLock()
-	authority, err := url.JoinPath(authorityBaseURL, tenantID)
+	authority, err := url.JoinPath(authorityBaseURL, url.PathEscape(tenantID))
 	authorityBaseURLMu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct authority URL: %v", err)
