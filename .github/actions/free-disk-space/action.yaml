@@ -1,0 +1,19 @@
+name: Free disk space for LXD test containers
+description: Removes the Android SDK from GitHub-hosted runners for coverage jobs.
+
+runs:
+  using: composite
+  steps:
+    - name: Free disk space for LXD test containers
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: |-
+        set -euo pipefail
+        echo "Host storage before cleanup:"
+        df -h /var/tmp
+
+        # These coverage jobs need .NET for reportgenerator, not Android.
+        sudo rm -rf -- /usr/local/lib/android/sdk
+
+        echo "Host storage after cleanup:"
+        df -h /var/tmp
