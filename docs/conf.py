@@ -11,9 +11,9 @@ import textwrap
 # A complete list of built-in Sphinx configuration values:
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 #
-# The Sphinx Stack uses the Canonical Sphinx theme to keep all documentation consistent
+# The Sphinx Stack uses the Ulwazi theme to keep all documentation consistent
 # and on brand:
-# https://github.com/canonical/canonical-sphinx
+# https://github.com/canonical/ulwazi
 
 #######################
 # Project information #
@@ -82,19 +82,21 @@ html_context = {
     # each page.
     # Change to your documentation GitHub repository URL or leave empty.
     "github_url": "https://github.com/canonical/authd",
+    "feedback": True,
     # Docs branch in the repo; used in links for viewing the source files
-    "repo_default_branch": "main",
+    "repo_branch": "main",
     # Docs location in the repo; used in links for viewing the source files
     "repo_folder": "/docs/",
-    # To enable or disable the Previous / Next buttons at the bottom of pages
-    # Valid options: none, prev, next, both
-    "sequential_nav": "both",
+    "default_source_extension": ".md",
     # To enable listing contributors on individual pages, set to True
     "display_contributors": False,
-    # Required for feedback button
-    "github_issues": "enabled",
     # Passes the top-level 'author' value to the theme
     "author": author,
+    "logo_title": "Ubuntu",
+    "logo_link_URL": "https://ubuntu.com",
+    "logo_img_URL": "https://assets.ubuntu.com/v1/82818827-CoF_white.svg",
+    # Google Tag Manager container used for analytics on authd's docs.
+    "tag_id": "GTM-KNX3CJC",
     # Documentation license information
     "license": {
         # Specify your project's license.
@@ -153,6 +155,10 @@ sitemap_excludes = [
 html_static_path = ["_static"]
 # Publishes context7.json as-is at the site root.
 html_extra_path = ["context7.json"]
+# NOTE: "_templates" is not referenced here because its files (page.html,
+# header.html, footer.html, version-warning.html) override Furo templates
+# that don't exist in the new "ulwazi" theme. The files are kept for
+# reference when adapting them to the new theme.
 templates_path = ["_templates"]
 
 #############
@@ -233,8 +239,11 @@ myst_heading_anchors = 3
 # Custom Sphinx extensions; see
 # https://www.sphinx-doc.org/en/master/usage/extensions/index.html
 extensions = [
-    "canonical_sphinx",
-    "notfound.extension",
+    # "canonical_sphinx",
+    "myst_parser",
+    "ulwazi",
+    "sphinx_modern_pdf_style",
+    # "notfound.extension",
     "sphinx_design",
     "sphinx_rerediraffe",
     "sphinx_reredirects",
@@ -262,6 +271,14 @@ exclude_patterns = [
     "_dev",
 ]
 
+html_theme = "ulwazi"
+
+# Configure source suffix to include markdown files
+source_suffix = {
+    ".rst": "restructuredtext",
+    ".md": "markdown",
+}
+
 # Adds custom CSS files, located remotely or in 'html_static_path'.
 html_css_files = [
     "https://assets.ubuntu.com/v1/d86746ef-cookie_banner.css",
@@ -272,6 +289,8 @@ html_css_files = [
 html_js_files = [
     "https://assets.ubuntu.com/v1/287a5e8f-bundle.js",
 ]
+
+set_modern_pdf_config = True
 
 # Appends extra markup to the end of every document written in reST
 # rst_epilog = """
