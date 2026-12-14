@@ -79,6 +79,14 @@ pub(crate) use std::ffi::c_int;
 #[cfg(not(target_os = "wasi"))]
 pub(crate) use libc::AF_UNIX;
 pub(crate) use libc::{AF_INET, AF_INET6};
+
+#[cfg(all(
+    feature = "all",
+    any(target_arch = "x86_64", target_arch = "s390x"),
+    target_env = "gnu"
+))]
+pub(crate) use libc::AF_IUCV;
+
 // Used in `Type`.
 #[cfg(all(feature = "all", target_os = "linux"))]
 pub(crate) use libc::SOCK_DCCP;
@@ -135,7 +143,7 @@ pub(crate) use libc::MSG_TRUNC;
 #[cfg(not(any(target_os = "redox", target_os = "wasi")))]
 pub(crate) use libc::SO_OOBINLINE;
 // Used in `Socket`.
-#[cfg(not(any(target_os = "nto", target_os = "nuttx")))]
+#[cfg(not(any(target_os = "nuttx")))]
 pub(crate) use libc::ipv6_mreq as Ipv6Mreq;
 #[cfg(all(feature = "all", target_os = "linux"))]
 pub(crate) use libc::IPV6_HDRINCL;
@@ -198,7 +206,7 @@ pub(crate) use libc::IP_HDRINCL;
     target_os = "solaris",
     target_os = "haiku",
     target_os = "hurd",
-    target_os = "nto",
+    all(target_os = "nto", not(target_env = "nto71_iosock")),
     target_os = "espidf",
     target_os = "nuttx",
     target_os = "vita",
@@ -252,7 +260,7 @@ pub(crate) use libc::{
     target_os = "openbsd",
     target_os = "redox",
     target_os = "fuchsia",
-    target_os = "nto",
+    all(target_os = "nto", not(target_env = "nto71_iosock")),
     target_os = "espidf",
     target_os = "vita",
     target_os = "wasi",
@@ -271,6 +279,7 @@ pub(crate) use libc::{
     target_os = "macos",
     target_os = "netbsd",
     target_os = "nto",
+    target_os = "qnx",
     target_os = "openbsd",
     target_os = "solaris",
     target_os = "tvos",
@@ -289,6 +298,8 @@ pub(crate) use libc::{IPV6_ADD_MEMBERSHIP, IPV6_DROP_MEMBERSHIP};
     target_os = "macos",
     target_os = "netbsd",
     target_os = "openbsd",
+    target_os = "nto",
+    target_os = "qnx",
     target_os = "solaris",
     target_os = "tvos",
     target_os = "watchos",
@@ -297,6 +308,8 @@ pub(crate) use libc::{IPV6_ADD_MEMBERSHIP, IPV6_DROP_MEMBERSHIP};
 pub(crate) use libc::{
     IPV6_JOIN_GROUP as IPV6_ADD_MEMBERSHIP, IPV6_LEAVE_GROUP as IPV6_DROP_MEMBERSHIP,
 };
+#[cfg(all(feature = "all", any(target_os = "linux", target_os = "illumos")))]
+pub(crate) use libc::{IPV6_MINHOPCOUNT, IP_MINTTL};
 #[cfg(not(target_os = "wasi"))]
 pub(crate) use libc::{IPV6_MULTICAST_HOPS, IPV6_MULTICAST_IF, IP_MULTICAST_IF, MSG_OOB};
 #[cfg(all(
@@ -427,6 +440,7 @@ type IovLen = usize;
     target_os = "macos",
     target_os = "netbsd",
     target_os = "nto",
+    target_os = "qnx",
     target_os = "openbsd",
     target_os = "solaris",
     target_os = "tvos",
@@ -506,6 +520,8 @@ impl Type {
             target_os = "redox",
             target_os = "solaris",
             target_os = "cygwin",
+            target_os = "qnx",
+            target_os = "nto",
         )
     ))]
     pub const fn cloexec(self) -> Type {
@@ -526,6 +542,8 @@ impl Type {
         target_os = "redox",
         target_os = "solaris",
         target_os = "cygwin",
+        target_os = "qnx",
+        target_os = "nto",
     ))]
     pub(crate) const fn _cloexec(self) -> Type {
         Type(self.0 | libc::SOCK_CLOEXEC)
@@ -765,14 +783,59 @@ pub(crate) fn unix_sockaddr(path: &Path) -> io::Result<SockAddr> {
     Ok(unsafe { SockAddr::new(storage, len as socklen_t) })
 }
 
+#[cfg(all(
+    feature = "all",
+    any(target_arch = "x86_64", target_arch = "s390x"),
+    target_env = "gnu"
+))]
+fn copy_and_pad_with_spaces(src: &str, target: &mut [libc::c_char; 8]) -> io::Result<()> {
+    let bytes = src.as_bytes();
+    if bytes.len() > target.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IUCV address component is too long",
+        ));
+    }
+    let mut bytes_iter = bytes.iter();
+    for c in target {
+        if let Some(b) = bytes_iter.next() {
+            *c = *b as libc::c_char;
+        } else {
+            *c = b' ' as libc::c_char;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "all",
+    any(target_arch = "x86_64", target_arch = "s390x"),
+    target_env = "gnu"
+))]
+pub(crate) fn iucv_sockaddr(userid: &str, name: &str) -> io::Result<SockAddr> {
+    let mut storage = SockAddrStorage::zeroed();
+    {
+        // SAFETY: sockaddr_iucv is one of the sockaddr_* types defined by this platform.
+        let storage = unsafe { storage.view_as::<libc::sockaddr_iucv>() };
+
+        storage.siucv_family = libc::AF_IUCV as sa_family_t;
+        // Note that storage.siucv_port is initialized to zero above, which is required for the reserved field
+        // Note that storage.siucv_addr is initialized to zero above, which is required for the reserved field
+        storage.siucv_nodeid = [b' ' as libc::c_char; 8]; // Required for the reserved field
+        copy_and_pad_with_spaces(userid, &mut storage.siucv_user_id)?;
+        copy_and_pad_with_spaces(name, &mut storage.siucv_name)?;
+    }
+    Ok(unsafe { SockAddr::new(storage, mem::size_of::<libc::sockaddr_iucv>() as socklen_t) })
+}
+
 // Used in `MsgHdr`.
 #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
 pub(crate) use libc::msghdr;
 
 #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
-pub(crate) fn set_msghdr_name(msg: &mut msghdr, name: &SockAddr) {
-    msg.msg_name = name.as_ptr() as *mut _;
-    msg.msg_namelen = name.len();
+pub(crate) fn set_msghdr_name(msg: &mut msghdr, name: *mut SockAddrStorage, name_len: socklen_t) {
+    msg.msg_name = name as *mut _;
+    msg.msg_namelen = name_len;
 }
 
 #[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
@@ -874,7 +937,21 @@ impl SockAddr {
     /// Should not be called on unnamed addresses.
     fn path_len(&self, storage: &libc::sockaddr_un) -> usize {
         debug_assert!(!self.is_unnamed());
-        self.len() as usize - offset_of_path(storage) - 1
+        let len = usize::min(
+            self.len() as usize - offset_of_path(storage),
+            storage.sun_path.len(),
+        );
+        if storage.sun_path[0] == 0 {
+            // Abstract name: skip the initial null byte.
+            len - 1
+        } else if storage.sun_path[len - 1] == 0 {
+            // Pathname whose length includes the terminating null byte (e.g. Linux).
+            len - 1
+        } else {
+            // Pathname whose length does not include it (e.g. FreeBSD, NetBSD, QNX, or a
+            // 108-byte pathname on Linux).
+            len
+        }
     }
 
     /// Get a u8 slice for the bytes of the pathname or abstract name.
@@ -901,9 +978,7 @@ impl SockAddr {
     /// address, otherwise returns `None`.
     pub fn as_unix(&self) -> Option<std::os::unix::net::SocketAddr> {
         let path = self.as_pathname()?;
-        // SAFETY: we can represent this as a valid pathname, then so can the
-        // standard library.
-        Some(std::os::unix::net::SocketAddr::from_pathname(path).unwrap())
+        std::os::unix::net::SocketAddr::from_pathname(path).ok()
     }
 
     /// Returns this address as a `Path` reference if it is an `AF_UNIX`
@@ -1277,7 +1352,7 @@ pub(crate) fn set_tcp_keepalive(fd: RawSocket, keepalive: &TcpKeepalive) -> io::
     #[cfg(not(any(
         target_os = "haiku",
         target_os = "openbsd",
-        target_os = "nto",
+        all(target_os = "nto", not(target_env = "nto71_iosock")),
         target_os = "vita"
     )))]
     if let Some(time) = keepalive.time {
@@ -1297,6 +1372,8 @@ pub(crate) fn set_tcp_keepalive(fd: RawSocket, keepalive: &TcpKeepalive) -> io::
         target_os = "ios",
         target_os = "visionos",
         target_os = "linux",
+        all(target_os = "nto", target_env = "nto71_iosock"),
+        target_os = "qnx",
         target_os = "macos",
         target_os = "netbsd",
         target_os = "tvos",
@@ -1316,7 +1393,7 @@ pub(crate) fn set_tcp_keepalive(fd: RawSocket, keepalive: &TcpKeepalive) -> io::
         }
     }
 
-    #[cfg(target_os = "nto")]
+    #[cfg(all(target_os = "nto", not(target_env = "nto71_iosock")))]
     if let Some(time) = keepalive.time {
         let secs = into_timeval(Some(time));
         unsafe { setsockopt(fd, libc::IPPROTO_TCP, KEEPALIVE_TIME, secs)? }
@@ -1328,7 +1405,7 @@ pub(crate) fn set_tcp_keepalive(fd: RawSocket, keepalive: &TcpKeepalive) -> io::
 #[cfg(not(any(
     target_os = "haiku",
     target_os = "openbsd",
-    target_os = "nto",
+    all(target_os = "nto", not(target_env = "nto71_iosock")),
     target_os = "vita"
 )))]
 fn into_secs(duration: Duration) -> c_int {
@@ -1434,7 +1511,7 @@ pub(crate) fn from_in6_addr(addr: in6_addr) -> Ipv6Addr {
     target_os = "openbsd",
     target_os = "redox",
     target_os = "solaris",
-    target_os = "nto",
+    all(target_os = "nto", not(target_env = "nto71_iosock")),
     target_os = "espidf",
     target_os = "vita",
     target_os = "cygwin",
@@ -1562,6 +1639,7 @@ impl crate::Socket {
             target_os = "tvos",
             target_os = "watchos",
             target_os = "wasi",
+            target_os = "nuttx",
             target_os = "horizon"
         ),
         allow(rustdoc::broken_intra_doc_links)

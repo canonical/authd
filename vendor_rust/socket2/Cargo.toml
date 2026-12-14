@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.70"
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 authors = [
     "Alex Crichton <alex@alexcrichton.com>",
     "Thomas de Zeeuw <thomasdezeeuw@gmail.com>",
@@ -91,7 +91,7 @@ name = "socket2"
 path = "src/lib.rs"
 
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies.libc]
-version = "0.2.172"
+version = "0.2.190"
 
 [target."cfg(windows)".dependencies.windows-sys]
 version = ">=0.60, <0.62"
