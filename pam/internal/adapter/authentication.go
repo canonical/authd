@@ -25,6 +25,8 @@ import (
 )
 
 const (
+	defaultAuthDeniedMessage = "Access denied"
+
 	// cancellationWait is the time that we are waiting for the cancellation to be
 	// delivered to the brokers, but also it's used to compute the time we should
 	// wait for the fully cancellation to have completed once delivered.
@@ -443,7 +445,7 @@ func (m authenticationModel) Update(msg tea.Msg) (authModel authenticationModel,
 
 		case auth.Denied:
 			if authMsg == "" {
-				authMsg = "Access denied"
+				authMsg = defaultAuthDeniedMessage
 			}
 			return m, sendEvent(pamError{status: pam.ErrAuth, msg: authMsg})
 
