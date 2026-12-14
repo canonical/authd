@@ -54,7 +54,7 @@ type gdmStopConversations struct{}
 // Init initializes the main model orchestrator.
 func (m gdmModel) Init() tea.Cmd {
 	return tea.Sequence(m.protoHello(),
-		requestUICapabilities(m.pamMTx),
+		m.requestUICapabilities(),
 		m.pollGdm())
 }
 
@@ -82,9 +82,9 @@ func (m gdmModel) protoHello() tea.Cmd {
 	return nil
 }
 
-func requestUICapabilities(mTx pam.ModuleTransaction) tea.Cmd {
+func (m gdmModel) requestUICapabilities() tea.Cmd {
 	return func() tea.Msg {
-		res, err := gdm.SendRequestTyped[*gdm.ResponseData_UiLayoutCapabilities](mTx,
+		res, err := gdm.SendRequestTyped[*gdm.ResponseData_UiLayoutCapabilities](m.pamMTx,
 			&gdm.RequestData_UiLayoutCapabilities{})
 		if err != nil {
 			return pamError{
