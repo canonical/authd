@@ -36,10 +36,57 @@ export default {
 
     // Serve file objects only for non-directory paths.
     if (!wantsDirectory && path) {
-      const object = await env.BUCKET.get(path);
+      // shortcut: If-Range always falls back to the whole file because the worker
+      // does not validate the client's version; check it if resume needs 206.
+      // Otherwise pass the Range header to R2 so browsers can seek.
+      const range =
+        request.method === "GET" &&
+        request.headers.has("Range") &&
+        !request.headers.has("If-Range")
+          ? request.headers
+          : undefined;
+
+      let object;
+      try {
+        object = await env.BUCKET.get(path, { range });
+      } catch (error) {
+        if (error instanceof Error && error.message.endsWith("(10039)")) {
+          const head = await env.BUCKET.head(path);
+          if (head === null) {
+            return new Response("Not found", { status: 404 });
+          }
+          return new Response("Range Not Satisfiable", {
+            status: 416,
+            headers: { "content-range": `bytes */${head.size}` },
+          });
+        }
+        throw error;
+      }
+
       if (object) {
         const headers = new Headers();
         object.writeHttpMetadata(headers);
+        headers.set("etag", object.httpEtag);
+        headers.set("accept-ranges", "bytes");
+
+        const objectRange = object.range;
+        if (
+          range !== undefined &&
+          objectRange &&
+          "offset" in objectRange &&
+          typeof objectRange.offset === "number" &&
+          typeof objectRange.length === "number" &&
+          objectRange.length > 0 &&
+          objectRange.length < object.size
+        ) {
+          const end = objectRange.offset + objectRange.length - 1;
+          headers.set(
+            "content-range",
+            `bytes ${objectRange.offset}-${end}/${object.size}`
+          );
+          return new Response(object.body, { status: 206, headers });
+        }
+
         return new Response(object.body, { headers });
       }
     }
