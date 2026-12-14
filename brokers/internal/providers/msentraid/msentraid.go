@@ -580,7 +580,7 @@ func clientCredentialsTokenURL(issuerURL string) (string, error) {
 	}
 
 	baseURL := (&url.URL{Scheme: issuer.Scheme, Host: issuer.Host}).String()
-	tokenURL, err := url.JoinPath(baseURL, tid, "oauth2", "v2.0", "token")
+	tokenURL, err := url.JoinPath(baseURL, url.PathEscape(tid), "oauth2", "v2.0", "token")
 	if err != nil {
 		return "", fmt.Errorf("failed to construct client credentials token URL: %w", err)
 	}
