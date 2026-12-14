@@ -1,3 +1,18 @@
+# 0.1.22 (2026-12-09)
+
+- Add `client::legacy::HttpConnector::set_linger()` to configure `SO_LINGER`.
+- Add Wasm and Fuchsia support to the `client-legacy` feature with a custom connector.
+- Add `rt::tokio::TokioHandleExecutor` to spawn tasks on a specific Tokio runtime.
+- Add `rt::tokio::TokioLocalExecutor` to spawn `!Send` tasks.
+- Add a `single_threaded_server` example that serves `!Send` futures.
+
+- Fix `server::conn::auto` to use the HTTP/1 `header_read_timeout` when detecting HTTP version.
+- Fix `client::proxy::Matcher::from_system()` to support wininet format.
+- Fix `client::legacy::proxy::socks` to default port 80 if URL is `http://`.
+- Fix `client::pool::singleton` so a canceled call doesn't cancel a new connect.
+- Fix `HttpConnector` to filter remote addresses by the configured local address family even when Happy Eyeballs is disabled.
+
+
 # 0.1.21 (2026-09-24)
 
 This release bumps the minimal supported Rust version (MSRV) from 1.64 to 1.85.

@@ -158,7 +158,11 @@ impl Drop for UringContext {
 
         // Make sure we flush the submission queue before dropping the driver.
         if !self.ring_mut().submission().is_empty() {
-            self.submit().expect("Internal error when dropping driver");
+            if let Err(error) = self.submit() {
+                // The kernel may still be using resources from previously submitted operations.
+                mem::forget(mem::take(&mut self.ops));
+                panic!("Internal error when dropping driver: {error:?}");
+            }
         }
 
         let mut ops = std::mem::take(&mut self.ops);
@@ -168,9 +172,21 @@ impl Drop for UringContext {
 
         while !ops.is_empty() {
             // Wait until at least one completion is available.
-            self.ring_mut()
-                .submit_and_wait(1)
-                .expect("Internal error when dropping driver");
+            match self.ring_mut().submit_and_wait(1) {
+                Ok(_) => {}
+                // A failed wait can still leave completions available. Drain them below
+                // before retrying, retaining resources for operations that remain pending.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                    ) => {}
+                Err(error) => {
+                    // The kernel may still be using the resources held by pending operations.
+                    mem::forget(ops);
+                    panic!("Internal error when dropping driver: {error:?}");
+                }
+            }
 
             for cqe in self.ring_mut().completion() {
                 let idx = cqe.user_data() as usize;
@@ -336,10 +352,18 @@ impl Handle {
 
         let cancel_data = data.expect("Data should be present").cancel();
         match mem::replace(lifecycle, Lifecycle::Cancelled(cancel_data)) {
-            Lifecycle::Submitted | Lifecycle::Waiting(_) => (),
+            previous @ (Lifecycle::Submitted | Lifecycle::Waiting(_)) => {
+                drop(guard);
+                // A waker destructor may cancel another filesystem operation.
+                drop(previous);
+            }
             // The driver saw the completion, but it was never polled.
             Lifecycle::Completed(cqe) => {
-                if let Lifecycle::Cancelled(CancelData::Open(_)) = lifecycle {
+                let cancelled = ops.remove(index);
+                // `cancelled` drops after this unlock, as the owner of a write's
+                // `Bytes` buffer may cancel another operation from its destructor.
+                drop(guard);
+                if let Lifecycle::Cancelled(CancelData::Open(_)) = &cancelled {
                     if let Ok(fd) = CqeResult::from(cqe).result {
                         // SAFETY: the successful CQE result provides
                         // a non-negative integer, and the event is
@@ -347,10 +371,11 @@ impl Handle {
                         unsafe { OwnedFd::from_raw_fd(fd as i32) };
                     }
                 }
-                // We can safely remove the entry from the slab, as it has already been completed.
-                ops.remove(index);
             }
-            prev => panic!("Unexpected state: {prev:?}"),
+            prev => {
+                drop(guard);
+                panic!("Unexpected state: {prev:?}");
+            }
         };
     }
 }

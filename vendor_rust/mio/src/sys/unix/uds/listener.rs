@@ -76,6 +76,7 @@ pub(crate) fn accept(listener: &net::UnixListener) -> io::Result<(UnixStream, So
         target_os = "espidf",
         target_os = "vita",
         target_os = "nto",
+        target_os = "qnx",
         target_os = "horizon",
         // Android x86's seccomp profile forbids calls to `accept4(2)`
         // See https://github.com/tokio-rs/mio/issues/1445 for details
@@ -107,6 +108,7 @@ pub(crate) fn accept(listener: &net::UnixListener) -> io::Result<(UnixStream, So
         target_os = "espidf",
         target_os = "vita",
         target_os = "nto",
+        target_os = "qnx",
         target_os = "horizon",
         all(target_arch = "x86", target_os = "android")
     ))]
@@ -129,6 +131,7 @@ pub(crate) fn accept(listener: &net::UnixListener) -> io::Result<(UnixStream, So
             target_os = "espidf",
             target_os = "vita",
             target_os = "nto",
+            target_os = "qnx",
         ))]
         syscall!(fcntl(socket, libc::F_SETFL, libc::O_NONBLOCK))?;
 
@@ -138,7 +141,10 @@ pub(crate) fn accept(listener: &net::UnixListener) -> io::Result<(UnixStream, So
     let socket = socket.map(UnixStream::from_std)?;
 
     #[allow(unused_mut)] // See below.
-    let mut path_len = socklen as usize - path_offset(&sockaddr);
+    let mut path_len = usize::min(
+        (socklen as usize).saturating_sub(path_offset(&sockaddr)),
+        sockaddr.sun_path.len(),
+    );
     // On FreeBSD and Darwin, it returns a length of 14/16, but an unnamed (all
     // zero) address. Map that to a length of 0 to match other OS.
     if sockaddr.sun_path[0] == 0 {
