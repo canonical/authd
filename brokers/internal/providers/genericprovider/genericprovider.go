@@ -57,14 +57,16 @@ func (p GenericProvider) GetUserInfo(claimer info.Claimer, _ bool) (info.User, e
 	rawEmailVerified, present := claimsMap["email_verified"]
 	if !present {
 		return info.User{}, &providerErrors.ForDisplayError{
-			Message: "Authentication failure: email not verified",
-			Err:     providerErrors.NewMissingClaimError("email_verified"),
+			Message:      "Authentication failure: email not verified",
+			Err:          providerErrors.NewMissingClaimError("email_verified"),
+			PolicyDenial: true,
 		}
 	}
 	if verified, ok := rawEmailVerified.(bool); !ok || !verified {
 		return info.User{}, &providerErrors.ForDisplayError{
-			Message: "Authentication failure: email not verified",
-			Err:     errors.New("email_verified claim value is false or malformed"),
+			Message:      "Authentication failure: email not verified",
+			Err:          errors.New("email_verified claim value is false or malformed"),
+			PolicyDenial: true,
 		}
 	}
 

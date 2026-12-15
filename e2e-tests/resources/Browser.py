@@ -37,14 +37,8 @@ class Browser:
     """Library for browser automation using a headless browser."""
 
     @keyword
-    def login(self, usercode: str, output_dir: str = "."):
-        """Perform device code flow with the given username, password and
-        usercode using a broker-specific browser automation script. The window
-        opened by the script is run off screen using Xvfb unless ``SHOW_WEBVIEW``
-        is set. Output is streamed to stderr in real time and also logged to the
-        Robot Framework log file after the process completes.
-        The ``BROKER`` environment variable selects which login script to use.
-        """
+    def get_login_command(self, usercode: str, output_dir: str = ".") -> list[str]:
+        """Build the device-code login command for the broker selected by ``BROKER``."""
         broker = os.environ.get("BROKER")
         script = _BROKER_LOGIN_SCRIPTS.get(broker)
         if not script:
@@ -69,6 +63,18 @@ class Browser:
                 "-a",
                 "--",
             ] + command
+        return command
+
+    @keyword
+    def login(self, usercode: str, output_dir: str = "."):
+        """Perform device code flow with the given usercode using a
+        broker-specific browser automation script. The window
+        opened by the script is run off screen using Xvfb unless ``SHOW_WEBVIEW``
+        is set. Output is streamed to stderr in real time and also logged to the
+        Robot Framework log file after the process completes.
+        The ``BROKER`` environment variable selects which login script to use.
+        """
+        command = self.get_login_command(usercode, output_dir)
 
         lines = []
         process = subprocess.Popen(

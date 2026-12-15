@@ -34,9 +34,12 @@ func (e *RetryWithDeviceCodeFlowError) Unwrap() error {
 }
 
 // ForDisplayError is an error type for errors that are meant to be displayed to the user.
+// Set PolicyDenial for terminal account, device, policy, or configuration denials whose
+// message should be shown on a login screen.
 type ForDisplayError struct {
-	Message string
-	Err     error
+	Message      string
+	Err          error
+	PolicyDenial bool
 }
 
 func (e *ForDisplayError) Error() string {
