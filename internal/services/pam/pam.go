@@ -558,7 +558,7 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 	}
 	// IAResponse.Msg carries a JSON {"message": ...} envelope (or an empty
 	// string when there is no message), matching the format expected by the
-	// PAM client's dataToMsg parser.
+	// PAM client's parseAuthData parser.
 	msg := ""
 	if grantedData.Message != "" {
 		messageData, err := json.Marshal(map[string]string{"message": grantedData.Message})
