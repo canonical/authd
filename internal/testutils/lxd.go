@@ -61,17 +61,18 @@ var (
 	canUseLXD     bool
 
 	lxdProvisionHooksMu sync.Mutex
-	lxdProvisionHooks   []func(t *testing.T, containerName string)
+	lxdProvisionHooks   []func(t *testing.T, containerName string, runAsRoot bool)
 )
 
 // RegisterLXDProvisionHook registers a function to run during container
 // provisioning, after system packages are installed but before the
 // provisioning marker is written. Use this to pre-warm build caches or
-// perform any other one-time test-specific setup.
+// perform any other one-time test-specific setup. runAsRoot is true when the
+// test that provisioned the container runs as root.
 //
 // Hooks registered after provisioning has already run for a given container
 // will not execute for that container.
-func RegisterLXDProvisionHook(fn func(t *testing.T, containerName string)) {
+func RegisterLXDProvisionHook(fn func(t *testing.T, containerName string, runAsRoot bool)) {
 	lxdProvisionHooksMu.Lock()
 	defer lxdProvisionHooksMu.Unlock()
 	lxdProvisionHooks = append(lxdProvisionHooks, fn)
@@ -136,7 +137,7 @@ func runTestInLXD(t *testing.T, ubuntuVersion string, always bool, testEnv ...st
 	}
 
 	requireLXD(t)
-	containerName := getOrCreateLXDContainer(t, ubuntuVersion)
+	containerName := getOrCreateLXDContainer(t, ubuntuVersion, always)
 
 	cwd, err := os.Getwd()
 	require.NoError(t, err, "Setup: could not get working directory")
@@ -321,7 +322,7 @@ func getHostMachineSlug() string {
 
 // getOrCreateLXDContainer returns the name of a persistent LXD container for
 // the given Ubuntu version. The container is reused across test runs.
-func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
+func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string, runAsRoot bool) string {
 	t.Helper()
 
 	lxdContainersMu.Lock()
@@ -332,7 +333,7 @@ func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
 	lxdContainersMu.Unlock()
 
 	once.Do(func() {
-		ensureLXDContainer(t, ubuntuVersion)
+		ensureLXDContainer(t, ubuntuVersion, runAsRoot)
 	})
 
 	return containerNameForVersion(ubuntuVersion)
@@ -340,7 +341,7 @@ func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
 
 // ensureLXDContainer ensures an LXD container for the given Ubuntu version
 // exists and is running, creating and provisioning it if necessary.
-func ensureLXDContainer(t *testing.T, ubuntuVersion string) {
+func ensureLXDContainer(t *testing.T, ubuntuVersion string, runAsRoot bool) {
 	t.Helper()
 
 	containerName := containerNameForVersion(ubuntuVersion)
@@ -355,7 +356,7 @@ func ensureLXDContainer(t *testing.T, ubuntuVersion string) {
 	default:
 		// Container doesn't exist — create and provision it.
 		t.Logf("Creating LXD container %s (Ubuntu %s)...", containerName, ubuntuVersion)
-		createLXDContainer(t, containerName, ubuntuVersion)
+		createLXDContainer(t, containerName, ubuntuVersion, runAsRoot)
 	}
 
 	// Ensure transient state is present (lost on container restart).
@@ -386,7 +387,7 @@ func lxcContainerState(containerName string) string {
 }
 
 // createLXDContainer creates and provisions a new LXD container.
-func createLXDContainer(t *testing.T, containerName, ubuntuVersion string) {
+func createLXDContainer(t *testing.T, containerName, ubuntuVersion string, runAsRoot bool) {
 	t.Helper()
 
 	// Map the host UID/GID to Ubuntu's default user (UID/GID 1000) inside the
@@ -414,7 +415,7 @@ func createLXDContainer(t *testing.T, containerName, ubuntuVersion string) {
 	ensureCargoCacheMounts(t, containerName)
 
 	// Install dependencies.
-	provisionLXDContainer(t, containerName)
+	provisionLXDContainer(t, containerName, runAsRoot)
 
 	t.Logf("LXD container %s ready", containerName)
 }
@@ -428,7 +429,7 @@ func lxdImageReferenceForVersion(ubuntuVersion string) string {
 }
 
 // provisionLXDContainer installs all required build/test dependencies.
-func provisionLXDContainer(t *testing.T, containerName string) {
+func provisionLXDContainer(t *testing.T, containerName string, runAsRoot bool) {
 	t.Helper()
 
 	// Check if already provisioned.
@@ -481,7 +482,7 @@ func provisionLXDContainer(t *testing.T, containerName string) {
 	hooks := lxdProvisionHooks
 	lxdProvisionHooksMu.Unlock()
 	for _, hook := range hooks {
-		hook(t, containerName)
+		hook(t, containerName, runAsRoot)
 	}
 
 	// Write the provisioning marker so we skip this on the next run.
