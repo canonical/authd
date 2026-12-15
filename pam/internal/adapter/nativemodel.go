@@ -326,19 +326,19 @@ func (m nativeModel) Update(msg tea.Msg) (nativeModel, tea.Cmd) {
 
 	case isAuthenticatedResultReceived:
 		access := msg.access
-		authMsg, err := grantedTolerantMsg(access, msg.msg)
+		reply, err := parseAuthMessage(access, msg.msg)
 		if cmd := maybeSendPamError(err); cmd != nil {
 			return m, cmd
 		}
 
 		switch access {
 		case auth.Granted:
-			return m, maybeSendPamError(m.sendInfo(authMsg))
+			return m, maybeSendPamError(m.sendInfo(reply.message))
 		case auth.Next:
 			m.uiLayout = nil
-			return m, maybeSendPamError(m.sendInfo(authMsg))
+			return m, maybeSendPamError(m.sendInfo(reply.message))
 		case auth.Retry:
-			return m, maybeSendPamError(m.sendError(authMsg))
+			return m, maybeSendPamError(m.sendError(reply.message))
 		case auth.Denied:
 			// This is handled by the main authentication model
 			return m, nil
