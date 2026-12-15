@@ -163,7 +163,7 @@ func newUIModelForClients(mTx pam.ModuleTransaction, clientType PamClientType, m
 
 	switch m.clientType {
 	case Gdm:
-		m.gdmModel = gdmModel{pamMTx: m.pamMTx}
+		m.gdmModel = gdmModel{pamMTx: m.pamMTx, state: &gdmConversationState{}}
 	case Native:
 		m.nativeModel = newNativeModel(m.pamMTx, userServiceClient)
 	}
@@ -627,7 +627,7 @@ func MsgFilter(model tea.Model, msg tea.Msg) tea.Msg {
 	m := convertTo[uiModel](model)
 	m.healthCheckCancel()
 
-	if m.clientType == Gdm && !m.gdmModel.conversationsStopped {
+	if m.clientType == Gdm && !m.gdmModel.isStopped() {
 		return tea.Sequence(sendEvent(gdmStopConversations{}), sendEvent(msg))()
 	}
 
