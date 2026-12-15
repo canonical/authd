@@ -54,4 +54,6 @@ const (
 	// UserIntegrationAuthModesPrefix is the prefix for a user listing for supported auth modes.
 	// The modes can be exposed as list, in the form: `user-auth-modes-id1,id2,id3-integration-whatever`.
 	UserIntegrationAuthModesPrefix = "user-auth-modes-"
+	// UserIntegrationDeniedPolicyPrefix identifies a test user denied after password verification.
+	UserIntegrationDeniedPolicyPrefix = "user-denied-policy-integration-"
 )

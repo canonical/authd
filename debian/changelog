@@ -1,8 +1,8 @@
-authd (0.7.2+git261214+1689+3bfc60c9) noble; urgency=medium
+authd (0.7.2+git261214+1691+87898f37) noble; urgency=medium
 
-  * Github build. Run id: 49208705108. Run number: 1689.
+  * Github build. Run id: 49287182364. Run number: 1691.
 
- -- Noor <nooreldeen.mansour@canonical.com>  Mon, 14 Dec 2026 03:56:48 +0000
+ -- Noor <nooreldeen.mansour@canonical.com>  Mon, 14 Dec 2026 12:38:56 +0000
 
 authd (0.7.2) stonking; urgency=medium
 
