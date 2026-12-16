@@ -27,6 +27,108 @@ type gdmConversationState struct {
 	mu      sync.Mutex
 	stopped bool
 	active  int
+
+	// Serialize polls, local selection notifications and returns to mode
+	// selection in wire order. Never hold mu while talking to GDM.
+	selectionMu sync.Mutex
+
+	selections               map[string]gdmAuthModeSelection
+	selectionGeneration      uint64
+	selectionResetGeneration uint64
+}
+
+type gdmAuthModeSelection struct {
+	dispatched  uint64
+	notified    uint64
+	echoPending bool
+}
+
+func (s *gdmConversationState) dispatchAuthMode(id string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selectionGeneration++
+	if s.selections == nil {
+		s.selections = make(map[string]gdmAuthModeSelection)
+	}
+	selection := s.selections[id]
+	selection.dispatched = s.selectionGeneration
+	s.selections[id] = selection
+	return selection.dispatched
+}
+
+func (s *gdmConversationState) authModeSelectionIsStale(id string, generation uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return generation < s.selections[id].dispatched
+}
+
+func (s *gdmConversationState) resetAuthModeSelections() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selections = nil
+	s.selectionResetGeneration = s.selectionGeneration
+}
+
+func (s *gdmConversationState) recordAuthModeNotification(id string, generation uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation <= s.selectionResetGeneration {
+		return
+	}
+	selection := s.selections[id]
+	selection.notified = max(selection.notified, generation)
+	// Even an older notification sent out of order can generate a new echo.
+	selection.echoPending = true
+	s.selections[id] = selection
+}
+
+// clearAuthModeEchoes requires mu to be held.
+func (s *gdmConversationState) clearAuthModeEchoes() {
+	for id, selection := range s.selections {
+		selection.echoPending = false
+		s.selections[id] = selection
+	}
+}
+
+func (s *gdmConversationState) filterPollSelections(events []*gdm.EventData) gdmPollResponse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	response := gdmPollResponse{pollResponse: events[:0]}
+	var echoed []string
+	for _, event := range events {
+		if stage := event.GetStageChanged(); stage != nil && stage.Stage == proto.Stage_authModeSelection {
+			s.clearAuthModeEchoes()
+		}
+		if selected := event.GetAuthModeSelected(); selected != nil {
+			id := selected.AuthModeId
+			selection := s.selections[id]
+			switch {
+			case selection.echoPending:
+				// A queued duplicate and its echo look identical. Drop all
+				// matches in this poll until a return to mode selection.
+				echoed = append(echoed, id)
+				continue
+			case selection.notified < selection.dispatched:
+				// This poll preceded the notification, even if a stage
+				// change cleared the echo of an earlier notification.
+				continue
+			}
+			if selection.notified != 0 {
+				if response.selectionGenerations == nil {
+					response.selectionGenerations = make(map[string]uint64)
+				}
+				response.selectionGenerations[id] = selection.notified
+			}
+		}
+		response.pollResponse = append(response.pollResponse, event)
+	}
+	for _, id := range echoed {
+		selection := s.selections[id]
+		selection.echoPending = false
+		s.selections[id] = selection
+	}
+	return response
 }
 
 func (s *gdmConversationState) isStopped() bool {
@@ -99,18 +201,11 @@ type gdmModel struct {
 	// further conversation with GDM should happen.
 	conversationsStopped  bool
 	stoppingConversations bool
-
-	// pendingEchoAuthModeID is the auth mode we last told GDM to select and
-	// whose echo we still expect back. GDM echoes our selection in its next
-	// poll; acting on that echo would issue a second SelectAuthenticationMode
-	// RPC (and, for device auth, mint a second device code that orphans the
-	// in-flight poll). It is consumed (cleared) by the first matching echo, so
-	// a later genuine re-selection of the same mode is still honored.
-	pendingEchoAuthModeID string
 }
 
 type gdmPollResponse struct {
-	pollResponse []*gdm.EventData
+	pollResponse         []*gdm.EventData
+	selectionGenerations map[string]uint64
 }
 
 type gdmPollDone struct{}
@@ -178,6 +273,10 @@ func (m gdmModel) pollGdm() tea.Cmd {
 	}
 
 	return func() tea.Msg {
+		if m.state != nil {
+			m.state.selectionMu.Lock()
+			defer m.state.selectionMu.Unlock()
+		}
 		if !m.startConversation() {
 			log.Debug(context.TODO(), "GdmModel: not polling GDM, conversations are stopped")
 			return nil
@@ -191,20 +290,23 @@ func (m gdmModel) pollGdm() tea.Cmd {
 				msg:    fmt.Sprintf("Sending GDM poll failed: %v", err),
 			}
 		}
-		return gdmPollResponse{gdmPollResults}
+		if m.state != nil {
+			return m.state.filterPollSelections(gdmPollResults)
+		}
+		return gdmPollResponse{pollResponse: gdmPollResults}
 	}
 }
 
-func (m gdmModel) handlePollResponse(gdmPollResults []*gdm.EventData) (gdmModel, tea.Cmd) {
+func (m gdmModel) handlePollResponse(response gdmPollResponse) (gdmModel, tea.Cmd) {
 	if log.IsLevelEnabled(log.DebugLevel) {
-		for _, result := range gdmPollResults {
+		for _, result := range response.pollResponse {
 			log.Debugf(context.TODO(), "GDM poll response: %v", result.SafeString())
 		}
 	}
 
 	var commands []tea.Cmd
 
-	for _, result := range gdmPollResults {
+	for _, result := range response.pollResponse {
 		switch res := result.Data.(type) {
 		case *gdm.EventData_UserSelected:
 			commands = append(commands, sendUserSelected(res.UserSelected.UserId))
@@ -225,20 +327,8 @@ func (m gdmModel) handlePollResponse(gdmPollResults []*gdm.EventData) (gdmModel,
 					status: pam.ErrSystem, msg: "missing auth mode id",
 				})
 			}
-			// GDM echoes back the auth mode we just told it to select. Ignore
-			// that one echo to avoid issuing a duplicate SelectAuthenticationMode
-			// RPC (which, for device auth, mints a second device code and
-			// orphans the in-flight poll). This is a one-shot per selection:
-			// a later genuine re-selection of the same mode (the user picking
-			// it again) is honored because the pending echo has been consumed.
-			if res.AuthModeSelected.AuthModeId == m.pendingEchoAuthModeID {
-				log.Debugf(context.TODO(),
-					"Ignoring GDM auth mode selection echo for %q",
-					res.AuthModeSelected.AuthModeId)
-				m.pendingEchoAuthModeID = ""
-				break
-			}
-			commands = append(commands, selectGdmAuthMode(res.AuthModeSelected.AuthModeId))
+			id := res.AuthModeSelected.AuthModeId
+			commands = append(commands, selectGdmAuthMode(id, response.selectionGenerations[id]))
 
 		case *gdm.EventData_IsAuthenticatedRequested:
 			if !m.waitingAuth {
@@ -333,9 +423,7 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case gdmPollResponse:
-		var cmd tea.Cmd
-		m, cmd = m.handlePollResponse(msg.pollResponse)
-		return m, cmd
+		return m.handlePollResponse(msg)
 
 	case gdmPollDone:
 		return m, tea.Sequence(
@@ -343,11 +431,6 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 			m.pollGdm())
 
 	case StageChanged:
-		// Entering auth mode selection permits a genuine re-selection, so an
-		// echo pending from the previous selection is no longer relevant.
-		if msg.Stage == proto.Stage_authModeSelection {
-			m.pendingEchoAuthModeID = ""
-		}
 		return m, m.changeStage(msg.Stage)
 
 	case userSelected:
@@ -376,16 +459,22 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 		})
 
 	case AuthModeSelected:
-		if !msg.fromGDM {
-			// Only selections sent to GDM are echoed in a later poll. A
-			// selection received from GDM is already that echo (or a genuine
-			// user re-selection), so recording it would suppress the next
-			// selection of the same mode.
-			m.pendingEchoAuthModeID = msg.ID
-		}
-		return m, m.emitEvent(&gdm.EventData_AuthModeSelected{
+		event := &gdm.EventData_AuthModeSelected{
 			AuthModeSelected: &gdm.Events_AuthModeSelected{AuthModeId: msg.ID},
-		})
+		}
+		if msg.fromGDM || m.state == nil {
+			return m, m.emitEvent(event)
+		}
+		generation := m.state.dispatchAuthMode(msg.ID)
+		return m, func() tea.Msg {
+			m.state.selectionMu.Lock()
+			defer m.state.selectionMu.Unlock()
+			result := m.emitEventSync(event)
+			if result == nil {
+				m.state.recordAuthModeNotification(msg.ID, generation)
+			}
+			return result
+		}
 
 	case UILayoutReceived:
 		return m, sendEvent(m.emitEventSync(&gdm.EventData_UiLayoutReceived{
@@ -464,6 +553,11 @@ func (m gdmModel) Update(msg tea.Msg) (gdmModel, tea.Cmd) {
 
 func (m gdmModel) changeStage(s proto.Stage) tea.Cmd {
 	return func() tea.Msg {
+		returningToModes := s == proto.Stage_authModeSelection && m.state != nil
+		if returningToModes {
+			m.state.selectionMu.Lock()
+			defer m.state.selectionMu.Unlock()
+		}
 		if !m.startConversation() {
 			return nil
 		}
@@ -477,6 +571,11 @@ func (m gdmModel) changeStage(s proto.Stage) tea.Cmd {
 				status: pam.ErrSystem,
 				msg:    fmt.Sprintf("Changing GDM stage failed: %v", err),
 			}
+		}
+		if returningToModes {
+			m.state.mu.Lock()
+			m.state.clearAuthModeEchoes()
+			m.state.mu.Unlock()
 		}
 		log.Debugf(context.TODO(), "Gdm stage change to %v sent", s)
 		return nil

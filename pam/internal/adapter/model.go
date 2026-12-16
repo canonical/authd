@@ -110,8 +110,9 @@ type GetAuthenticationModesRequested struct{}
 
 // AuthModeSelected is triggered when the authentication mode has been chosen.
 type AuthModeSelected struct {
-	ID      string
-	fromGDM bool
+	ID                  string
+	fromGDM             bool
+	selectionGeneration uint64
 }
 
 // UILayoutReceived means that we got the ui layout to display by the broker.
@@ -322,8 +323,8 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case SessionStarted:
 		safeMessageDebug(msg)
 		m.sessionStartingForBroker = ""
-		if m.clientType == Gdm {
-			m.gdmModel.pendingEchoAuthModeID = ""
+		if m.gdmModel.state != nil {
+			m.gdmModel.state.resetAuthModeSelections()
 		}
 		pubASN1, err := base64.StdEncoding.DecodeString(msg.encryptionKey)
 		if err != nil {
@@ -425,10 +426,27 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				msg:    "reselection of current auth mode without current ID",
 			})
 		}
-		return m, tea.Sequence(
-			m.updateClientModel(msg),
-			getLayout(m.client, m.currentSession.sessionID, msg.ID),
-		)
+		gdmState := m.gdmModel.state
+		if msg.fromGDM && gdmState != nil && gdmState.authModeSelectionIsStale(msg.ID, msg.selectionGeneration) {
+			return m, nil
+		}
+		if m.clientType == Gdm {
+			// A queued selection must pass the dispatch guard before it can
+			// change the mode used for retries.
+			m.authModeSelectionModel.currentAuthModeSelectedID = msg.ID
+		}
+		layoutCmd := getLayout(m.client, m.currentSession.sessionID, msg.ID)
+		notifyCmd := m.updateClientModel(msg)
+		if msg.fromGDM && gdmState != nil {
+			return m, tea.Sequence(notifyCmd, func() tea.Msg {
+				// Auto-selection may have dispatched while we waited for GDM's ack.
+				if gdmState.authModeSelectionIsStale(msg.ID, msg.selectionGeneration) {
+					return nil
+				}
+				return layoutCmd()
+			})
+		}
+		return m, tea.Sequence(notifyCmd, layoutCmd)
 
 	case UILayoutReceived:
 		safeMessageDebug(msg)
@@ -451,8 +469,8 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		safeMessageDebug(msg)
 		m.sessionStartingForBroker = ""
 		m.currentSession = nil
-		if m.clientType == Gdm {
-			m.gdmModel.pendingEchoAuthModeID = ""
+		if m.gdmModel.state != nil {
+			m.gdmModel.state.resetAuthModeSelections()
 		}
 		return m, nil
 
