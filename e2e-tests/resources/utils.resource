@@ -233,6 +233,13 @@ Cancel Operation
     Hid.Keys Combo    Control_L    c
     Match Text    @ubuntu    15
 
+Run Command With Authd State
+    [Arguments]    ${command}    ${timeout}=120
+    ${output} =    SSH.Execute
+    ...    set -e; before_version=$(dpkg-query -W -f='\${Version}' authd); ${command}; after_version=$(dpkg-query -W -f='\${Version}' authd); echo; echo __AUTHD_STATE__; echo VersionChanged=$([ "$before_version" != "$after_version" ] && echo yes || echo no); echo Socket=$(systemctl is-active authd.socket || true); systemctl show authd.service -p ActiveState -p InvocationID
+    ...    timeout=${timeout}
+    RETURN    ${output}
+
 Update Authd
     [Arguments]    ${skip_if_authd_stable_ppa_is_unavailable}=${False}
     ${apt_source_list}=    Get Environment Variable    APT_SOURCE    ${EMPTY}
@@ -289,18 +296,21 @@ Update Authd
     IF    $authd_deb != ''
         SSH.Copy To VM    ${authd_deb}    /home/ubuntu/authd-under-test.deb
         SSH.Execute    apt-mark unhold authd || true
-        SSH.Execute    apt-get install -y --allow-downgrades /home/ubuntu/authd-under-test.deb    timeout=120
+        ${transaction_output} =    Run Command With Authd State
+        ...    apt-get install -y --allow-downgrades /home/ubuntu/authd-under-test.deb
+        ...    timeout=120
         Configure Local Authd Policy
         Verify Local Authd
-    END
-    SSH.Execute    apt-get full-upgrade -y    timeout=600
-
-    IF    $authd_deb != ''
+        SSH.Execute    apt-get full-upgrade -y    timeout=600
         Verify Local Authd
-    ELSE
-        SSH.Execute    apt-get install -y --allow-downgrades authd    timeout=120
-        Verify Authd Source    ${authd_candidate_sources}
+        RETURN    ${transaction_output}
     END
+
+    ${transaction_output} =    Run Command With Authd State
+    ...    apt-get full-upgrade -y; apt-get install -y --allow-downgrades authd
+    ...    timeout=720
+    Verify Authd Source    ${authd_candidate_sources}
+    RETURN    ${transaction_output}
 
 Add APT Source
     [Arguments]    ${source}

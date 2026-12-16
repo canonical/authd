@@ -21,7 +21,8 @@ Test login after updating authd to the version under test
     ...    The ``-stable-installed`` snapshot has stable authd and broker. A
     ...    device-code login registers the account and populates the broker cache.
     ...    The test checks setup and logs in locally, upgrades authd and supported
-    ...    gnome-shell packages, then logs in again with the local password. That
+    ...    gnome-shell packages, checks that authd is active and restarted when
+    ...    its version changes, then logs in again with the local password. That
     ...    login checks the account, cache, home path and ownership.
 
     # Log in with local user
@@ -41,8 +42,10 @@ Test login after updating authd to the version under test
     Log Out From su Session
     Close Focused Window
 
-    Update Authd    skip_if_authd_stable_ppa_is_unavailable=${True}
+    ${previous_invocation} =    Get Active Authd Service Invocation ID
+    ${transaction_output} =    Update Authd    skip_if_authd_stable_ppa_is_unavailable=${True}
 
+    Check Authd Restarted    ${previous_invocation}    ${transaction_output}
     Log Authd Package Policies
 
     # Log in with remote user with local password after upgrading
