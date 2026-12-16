@@ -318,6 +318,25 @@ class CollectTests(unittest.TestCase):
                     self.assertIn("::error::Incomplete safe outputs", checked.stdout)
                     self.assertEqual(result["since"], "2026-10-18T03:00:00+00:00")
 
+    def test_issue_attachments_are_disabled_in_generated_configs(self):
+        workflow = (
+            Path(__file__).parents[1] / "workflows/nightly-ci-triage.lock.yml"
+        ).read_text()
+        for key in ("GH_AW_SAFE_OUTPUTS_CONFIG", "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"):
+            with self.subTest(config=key):
+                values = [
+                    line.partition(": ")[2]
+                    for line in workflow.splitlines()
+                    if line.lstrip().startswith(f"{key}: ")
+                ]
+                self.assertEqual(len(values), 1)
+                config = json.loads(json.loads(values[0]))
+                for operation in ("create_issue", "update_issue"):
+                    with self.subTest(operation=operation):
+                        limit = config[operation]["max_issue_artifacts"]
+                        self.assertIs(type(limit), int)
+                        self.assertEqual(limit, 0)
+
     def test_unusable_agent_output_keeps_window_for_retry(self):
         workflow = (
             Path(__file__).parents[1] / "workflows/nightly-ci-triage.lock.yml"
@@ -449,8 +468,16 @@ class CollectTests(unittest.TestCase):
                 ),
             ]
         )
-        for field in ("status", "state", "title", "labels", "assignees", "milestone"):
-            for value in ("closed", None, False, [], ""):
+        for field in (
+            "status",
+            "state",
+            "title",
+            "labels",
+            "assignees",
+            "milestone",
+            "artifacts",
+        ):
+            for value in ("closed", None, False, [], "", [{"path": "/tmp/report.txt"}]):
                 for operation in ({}, {"operation": "append"}):
                     cases.append(
                         (
