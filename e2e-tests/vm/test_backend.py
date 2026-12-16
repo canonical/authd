@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -29,7 +30,13 @@ class BackendTests(unittest.TestCase):
             "VM_NAME": "custom-resolute",
             "RELEASE": "resolute",
         }
-        for variable in ("ARTIFACTS_DIR", "CI", "NO_SNAPSHOT", "FORCE"):
+        for variable in (
+            "ARTIFACTS_DIR",
+            "CI",
+            "NO_SNAPSHOT",
+            "FORCE",
+            "SSH_IDENTITY_FILE",
+        ):
             self.env.pop(variable, None)
         self.script(
             self.hooks / "prepare-vm",
@@ -313,6 +320,55 @@ print('<domain><vsock><cid address="7"/></vsock></domain>')
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("VSOCK-CONNECT:7:22", result.stdout)
+
+    def test_ssh_identity_precedence_and_flags(self):
+        # Keep the wrappers from reading the developer's local config.env.
+        vm_dir = self.root / "vm"
+        shutil.copytree(VM_DIR / "lib", vm_dir / "lib")
+        for command in ("ssh", "scp"):
+            shutil.copy2(VM_DIR / f"{command}.sh", vm_dir)
+            self.script(self.commands / command, '#!/bin/sh\nprintf "%s\\n" "$@"\n')
+
+        self.env.pop("AUTHD_E2E_HOOKS_DIR")
+        self.script(self.commands / "virsh", "#!/bin/sh\nexit 0\n")
+        self.script(self.commands / "xmllint", "#!/bin/sh\ncat >/dev/null\necho 7\n")
+
+        for configured, inherited, expected in (
+            (False, None, None),
+            (True, None, "/config/key with spaces"),
+            (True, "/env/key", "/env/key"),
+            (True, "", None),
+        ):
+            if configured:
+                (vm_dir / "config.env").write_text(
+                    'echo noise\nSSH_IDENTITY_FILE="/config/key with spaces"\n'
+                )
+            env = self.env.copy()
+            if inherited is not None:
+                env["SSH_IDENTITY_FILE"] = inherited
+            for command, args in (
+                ("ssh", ["--", "hostname"]),
+                ("scp", ["local", "remote"]),
+            ):
+                with self.subTest(
+                    command=command, configured=configured, inherited=inherited
+                ):
+                    result = subprocess.run(
+                        [vm_dir / f"{command}.sh", *args],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    flags = result.stdout.splitlines()
+                    if expected is None:
+                        self.assertNotIn("-i", flags)
+                        self.assertNotIn("IdentitiesOnly=yes", flags)
+                    else:
+                        self.assertEqual(
+                            flags[:4], ["-o", "IdentitiesOnly=yes", "-i", expected]
+                        )
 
     def ppa_has_suite(self, statuses):
         counter = self.root / "curl-calls"
