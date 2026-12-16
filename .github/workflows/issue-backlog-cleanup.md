@@ -93,7 +93,7 @@ jobs:
       since: ${{ steps.window.outputs.since }}
       until: ${{ steps.window.outputs.until }}
     steps:
-      - name: Find the last successful scan
+      - name: Find the scan window
         id: window
         uses: actions/github-script@v9.0.0
         with:
@@ -103,29 +103,40 @@ jobs:
               owner, repo, run_id: context.runId,
             });
             const until = new Date(current.created_at);
+            let first = until;
             let previous;
             for await (const {data} of github.paginate.iterator(
               github.rest.actions.listWorkflowRuns, {
                 owner, repo,
                 workflow_id: current.workflow_id,
-                branch: context.payload.repository.default_branch,
-                status: "success",
+                // Include failed runs and avoid the 1,000-result cap on filtered searches.
                 per_page: 100,
               }
             )) {
               const candidates = data
                 .filter(run => run.id !== context.runId &&
+                  run.head_branch === context.payload.repository.default_branch &&
                   ["schedule", "workflow_dispatch"].includes(run.event) &&
                   new Date(run.created_at) < until)
                 .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
               for (const run of candidates) {
-                // A successful workflow can still have skipped the agent.
+                const created = new Date(run.created_at);
+                if (created < first) first = created;
+                if (run.conclusion !== "success") continue;
+                // A successful workflow can still have skipped the agent or cache save.
                 const jobs = await github.paginate(
                   github.rest.actions.listJobsForWorkflowRun, {
                     owner, repo, run_id: run.id, filter: "latest", per_page: 100,
                   }
                 );
-                if (jobs.some(job => job.name === "agent" && job.conclusion === "success")) {
+                const agentSucceeded = jobs.some(job =>
+                  job.name === "agent" && job.conclusion === "success");
+                const cacheSaved = jobs.some(job =>
+                  job.name === "update_cache_memory" && job.conclusion === "success" &&
+                  job.steps?.some(step =>
+                    step.name === "Save cache-memory to cache (default)" &&
+                    step.conclusion === "success"));
+                if (agentSucceeded && cacheSaved) {
                   previous = run;
                   break;
                 }
@@ -135,7 +146,7 @@ jobs:
             // Revisit an hour to cover boundary timestamps and search indexing delays.
             const since = previous
               ? new Date(new Date(previous.created_at).getTime() - 60 * 60 * 1000)
-              : new Date(until.getTime() - 24 * 60 * 60 * 1000);
+              : new Date(first.getTime() - 24 * 60 * 60 * 1000);
             core.setOutput("since", since.toISOString());
             core.setOutput("until", until.toISOString());
             core.info(`Scan activity from ${since.toISOString()} to ${until.toISOString()}`);
@@ -153,7 +164,8 @@ The only permitted GitHub write is an issue comment through `add_comment`.
 Work only in `${{ github.repository }}`. The activity window is
 `${{ needs.scan-window.outputs.since }}` through
 `${{ needs.scan-window.outputs.until }}`, inclusive.
-The first run covers the preceding 24 hours, not the entire historical backlog.
+Without a checkpoint, start 24 hours before the first eligible run, even if it
+failed. If there are no earlier eligible runs, cover the preceding 24 hours.
 
 Read `/tmp/gh-aw/cache-memory/backlog.json` if present. It may contain an
 `unfinished_since` timestamp and pending issue/PR numbers from an earlier run.
