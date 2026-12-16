@@ -45,9 +45,10 @@ jobs:
             echo "modified=true" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Check CI triage safeguards
+      - name: Check agentic workflow safeguards
         if: steps.update.outputs.modified == 'true'
         run: |
+          node --test .github/scripts/test-issue-backlog-cleanup.mjs
           python3 -m unittest discover -s .github/scripts -p 'test_collect_ci_failures.py'
           python3 -m unittest discover -s .github/scripts -p 'test_sign_agentic_update.py'
           python3 -m unittest discover -s .github/scripts -p 'test_gh_aw_version_line.py'
@@ -69,6 +70,7 @@ jobs:
 
           Validation:
           - `gh aw compile`: passed.
+          - `node --test .github/scripts/test-issue-backlog-cleanup.mjs`: passed.
           - `python3 -m unittest discover -s .github/scripts -p 'test_collect_ci_failures.py'`: passed.
           - `python3 -m unittest discover -s .github/scripts -p 'test_sign_agentic_update.py'`: passed.
           - `python3 -m unittest discover -s .github/scripts -p 'test_gh_aw_version_line.py'`: passed.
