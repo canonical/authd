@@ -769,6 +769,55 @@ func TestDeleteGroup(t *testing.T) {
 	}
 }
 
+func TestPrivateGroupLoginAlias(t *testing.T) {
+	userslocking.Z_ForTests_OverrideLockingWithCleanup(t)
+	client, m := newUserServiceClient(t, "")
+	database := userstestutils.DBManager(m)
+	const full = "short-account@example.com"
+	const short = "short-account"
+	const primaryGID = 34601
+	row := db.NewUserRow(short, primaryGID, primaryGID, "", "", "", "broker", "subject", full)
+	privateGroup := db.NewGroupRow(short, primaryGID, short)
+	require.NoError(t, database.UpdateUserEntry(row, []db.GroupRow{privateGroup}, nil))
+
+	req := &authd.GetGroupByNameRequest{Name: strings.ToUpper(full)}
+	g, err := client.GetGroupByName(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, short, g.GetName())
+	require.Equal(t, uint32(primaryGID), g.GetGid())
+
+	resp, err := client.SetGroupID(t.Context(), &authd.SetGroupIDRequest{Name: full, Id: 6666})
+	require.NoError(t, err)
+	require.True(t, resp.GetIdChanged())
+	user, err := m.UserByName(short)
+	require.NoError(t, err)
+	require.Equal(t, uint32(6666), user.GID)
+	_, err = client.DeleteGroup(t.Context(), &authd.DeleteGroupRequest{Name: full})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	const otherName = "another-account"
+	const exactGID = 34602
+	other := db.NewUserRow(otherName, exactGID, exactGID, "", "", "", "broker", "other-subject", "other@example.com")
+	exactGroup := db.NewGroupRow(full, exactGID, "exact-group")
+	require.NoError(t, database.UpdateUserEntry(other, []db.GroupRow{exactGroup}, nil))
+
+	g, err = client.GetGroupByName(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, full, g.GetName(), "the exact group must take precedence over the alias")
+	require.Equal(t, uint32(exactGID), g.GetGid())
+	_, err = client.GetGroupByName(t.Context(), &authd.GetGroupByNameRequest{Name: other.ProviderUsername})
+	require.Equal(t, codes.NotFound, status.Code(err), "a primary group not named after its owner must not get an alias")
+
+	_, err = client.SetGroupID(t.Context(), &authd.SetGroupIDRequest{Name: full, Id: 6667})
+	require.NoError(t, err)
+	g, err = client.GetGroupByName(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, uint32(6667), g.GetGid(), "mutation must target the exact group")
+	g, err = client.GetGroupByName(t.Context(), &authd.GetGroupByNameRequest{Name: short})
+	require.NoError(t, err)
+	require.Equal(t, uint32(6666), g.GetGid(), "the private group must not change")
+}
+
 // newUserServiceClient returns a new gRPC client for the CLI service.
 func newUserServiceClient(t *testing.T, dbFile string, currentUserNotRoot ...bool) (client authd.UserServiceClient, userManager *users.Manager) {
 	t.Helper()

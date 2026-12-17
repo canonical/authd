@@ -25,6 +25,7 @@ import (
 	"github.com/canonical/authd/internal/services/errmessages"
 	"github.com/canonical/authd/internal/services/pam"
 	"github.com/canonical/authd/internal/services/permissions"
+	"github.com/canonical/authd/internal/sshservice"
 	"github.com/canonical/authd/internal/systemd"
 	"github.com/canonical/authd/internal/testutils"
 	"github.com/canonical/authd/internal/testutils/golden"
@@ -268,6 +269,143 @@ func TestSelectBroker(t *testing.T) {
 			golden.CheckOrUpdate(t, got)
 		})
 	}
+}
+
+func TestAuthenticateWithShortUsernames(t *testing.T) {
+	t.Parallel()
+
+	cfg := users.DefaultConfig
+	cfg.UseShortUsernames = true
+	m, err := users.NewManager(cfg, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Stop() })
+	client := newPamClient(t, m, globalBrokerManager)
+	ctx := context.Background()
+
+	const shortName = "pam-short-name"
+	const fullName = shortName + "@example.com"
+	_, err = client.SelectBroker(ctx, &authd.SBRequest{
+		BrokerId: mockBrokerGeneratedID,
+		Username: shortName,
+		Mode:     authd.SessionMode_LOGIN,
+	})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "log in with the full username, including the domain")
+
+	for _, loginName := range []string{fullName, shortName, fullName} {
+		sessionID := selectBrokerForTest(t, client, loginName)
+		response, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+		require.NoError(t, err)
+		require.Equal(t, auth.Granted, response.GetAccess())
+		require.Equal(t, shortName, response.GetPamUser(), "login as %q", loginName)
+		_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+		require.NoError(t, err)
+	}
+	row, err := userstestutils.DBManager(m).UserByName(shortName)
+	require.NoError(t, err)
+	require.Equal(t, fullName, row.ProviderUsername)
+}
+
+func TestShortNameSSHEnrollmentRequiresNewConnection(t *testing.T) {
+	originalSSHService := sshservice.ServiceName
+	t.Cleanup(func() { sshservice.ServiceName = originalSSHService })
+
+	cfg := users.DefaultConfig
+	cfg.UseShortUsernames = true
+	m, err := users.NewManager(cfg, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Stop() })
+	client := newPamClient(t, m, globalBrokerManager)
+	ctx := context.Background()
+
+	const shortName = "pam-ssh-short-name"
+	const fullName = shortName + "@example.com"
+	uid, err := m.RegisterUserPreAuth(fullName)
+	require.NoError(t, err)
+
+	selectWithService := func(name, serviceName string) string {
+		t.Helper()
+		resp, err := client.SelectBroker(ctx, &authd.SBRequest{
+			BrokerId:    mockBrokerGeneratedID,
+			Username:    name,
+			Mode:        authd.SessionMode_LOGIN,
+			ServiceName: serviceName,
+		})
+		require.NoError(t, err)
+		return resp.GetSessionId()
+	}
+
+	// Install service files before the checks so named services do not all
+	// fall back to the default service.
+	pamDir := t.TempDir()
+	for _, svc := range []string{"sshd", "remote-login", "login", "sddm", "custom-ssh"} {
+		require.NoError(t, os.WriteFile(filepath.Join(pamDir, svc), nil, 0600))
+	}
+	t.Cleanup(pam.SetPAMDDirsForTests([]string{pamDir}))
+
+	// sshd and omitted or unconfigured services require reconnecting.
+	for _, serviceName := range []string{"sshd", "", "no-such-service"} {
+		sessionID := selectWithService(fullName, serviceName)
+		resp, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+		require.NoError(t, err, "service %q", serviceName)
+		require.Equal(t, auth.DeniedMaxTries, resp.GetAccess(), "service %q", serviceName)
+		require.Contains(t, resp.GetMsg(), "Connect again with the Unix username")
+		_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+		require.NoError(t, err)
+	}
+
+	// Named non-SSH services, including one whose name contains "ssh", work
+	// while the reservation is held.
+	for _, nonSSH := range []string{"login", "sddm", "custom-ssh", "remote-login"} {
+		localSessionID := selectWithService(fullName, nonSSH)
+		localResponse, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: localSessionID})
+		require.NoError(t, err, "service %q", nonSSH)
+		require.Equal(t, auth.Granted, localResponse.GetAccess())
+		require.Equal(t, shortName, localResponse.GetPamUser())
+		_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: localSessionID})
+		require.NoError(t, err)
+	}
+
+	// A build-time configured SSH service name replaces the default rule.
+	sshservice.ServiceName = "remote-login"
+	for _, serviceName := range []string{"remote-login", ""} {
+		sessionID := selectWithService(fullName, serviceName)
+		resp, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+		require.NoError(t, err, "service %q", serviceName)
+		require.Equal(t, auth.DeniedMaxTries, resp.GetAccess(), "service %q", serviceName)
+		require.Contains(t, resp.GetMsg(), "Connect again with the Unix username")
+		_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+		require.NoError(t, err)
+	}
+
+	// The previous default name is not SSH once the service name is overridden.
+	previousDefaultSession := selectWithService(fullName, "sshd")
+	previousDefaultResponse, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: previousDefaultSession})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, previousDefaultResponse.GetAccess())
+	_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: previousDefaultSession})
+	require.NoError(t, err)
+
+	// Enrollment committed the account, so GetBroker must already resolve the short name.
+	gbResp, err := client.GetBroker(ctx, &authd.GBRequest{Username: shortName})
+	require.NoError(t, err)
+	require.Equal(t, mockBrokerGeneratedID, gbResp.GetBroker())
+
+	entry, err := m.UserByName(shortName)
+	require.NoError(t, err)
+	require.Equal(t, uid, entry.UID)
+	require.Equal(t, uid, entry.GID)
+	require.Equal(t, "/home/"+shortName, entry.Dir)
+
+	sessionID := selectBrokerForTest(t, client, shortName)
+	response, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess())
+	require.Equal(t, shortName, response.GetPamUser())
+	_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
 }
 
 // The mock uses the same session ID for both ID-bearing and legacy accounts.
