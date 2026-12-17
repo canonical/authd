@@ -34,6 +34,21 @@ func WithGroupOutputPath(p string) Option {
 	}
 }
 
+// WithGshadowPath overrides the default /etc/gshadow path for tests.
+func WithGshadowPath(p string) Option {
+	return func(o *options) {
+		o.inputGshadowPath = p
+		o.outputGshadowPath = p
+	}
+}
+
+// WithAfterFileReplaceHookForTests injects a failure after replacing a local file.
+func WithAfterFileReplaceHookForTests(fn func(path string) error) Option {
+	return func(o *options) {
+		o.afterFileReplace = fn
+	}
+}
+
 // WithMockUserDBLocking uses a mock implementation to lock the users database.
 func WithMockUserDBLocking() Option {
 	return func(o *options) {

@@ -37,4 +37,36 @@ func Z_ForTests_SetGroupPath(inputGroupPath, outputGroupPath string) {
 
 	defaultOptions.inputGroupPath = inputGroupPath
 	defaultOptions.outputGroupPath = outputGroupPath
+	// Tests mocking /etc/group run unprivileged and cannot read host /etc/gshadow.
+	defaultOptions.inputGshadowPath = ""
+	defaultOptions.outputGshadowPath = ""
+}
+
+// Z_ForTests_SetGshadowPath sets the gshadow path for defaultOptions in tests.
+//
+// nolint:revive,nolintlint // We want to use underscores in the function name here.
+func Z_ForTests_SetGshadowPath(inputGshadowPath, outputGshadowPath string) {
+	testsdetection.MustBeTesting()
+
+	defaultOptions.inputGshadowPath = inputGshadowPath
+	defaultOptions.outputGshadowPath = outputGshadowPath
+}
+
+// Z_ForTests_SetAfterFileReplaceHook injects a failure after replacing a local file.
+// Tests using this can't be run in parallel.
+//
+// nolint:revive,nolintlint // We want to use underscores in the function name here.
+func Z_ForTests_SetAfterFileReplaceHook(fn func(path string) error) {
+	testsdetection.MustBeTesting()
+
+	defaultOptions.afterFileReplace = fn
+}
+
+// Z_ForTests_SetPasswdPath sets the passwd path for defaultOptions in tests.
+//
+// nolint:revive,nolintlint // We want to use underscores in the function name here.
+func Z_ForTests_SetPasswdPath(inputPasswdPath string) {
+	testsdetection.MustBeTesting()
+
+	defaultOptions.inputPasswdPath = inputPasswdPath
 }
