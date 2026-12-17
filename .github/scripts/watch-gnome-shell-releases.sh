@@ -92,10 +92,13 @@ A new Ubuntu \`gnome-shell\` source has been published to the **${series}-${pock
 ### Expected action
 
 1. Review the Ubuntu source changes and identify what must be carried into the \`${series}\` authd PPA package.
-2. Apply the required changes on the authd PPA branch [\`${ppa_salsa_branch}\`](https://salsa.debian.org/gnome-team/gnome-shell/-/tree/${ppa_salsa_branch}), update the Debian changelog, and open the related merge request(s).
-3. Build and test the updated package in the [\`authd-dev\` PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-dev), following the test steps in the [GNOME Shell release checklist](https://github.com/canonical/authd/blob/main/RELEASE.md#release-the-gnome-shell-authd-integration). After merging, publish it to [\`authd-edge\`](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-edge), validate it there, then copy it to the [stable \`authd\` PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd).
+2. Apply the required changes and open a Salsa merge request targeting [\`${ppa_salsa_branch}\`](https://salsa.debian.org/gnome-team/gnome-shell/-/tree/${ppa_salsa_branch}). Leave out \`debian/changelog\` changes.
+3. Build and test the updated package in the [\`authd-dev\` PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-dev) with an uncommitted \`~wip\` changelog entry.
+4. After the patches merge, follow the [GNOME Shell release checklist](https://github.com/canonical/authd/blob/main/RELEASE.md#release-the-gnome-shell-authd-integration) to finalize the changelog and tag the release. Publish it to [\`authd-edge\`](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-edge), validate it there, then copy it to the [stable \`authd\` PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd).
 
 Close this issue after reviewing this upload and either carrying any required changes into the stable \`authd\` PPA or confirming that no changes are needed.
+
+Coding agents: follow the [GNOME Shell watcher agent guide](https://github.com/canonical/authd/blob/main/.github/gnome-shell-watcher-agent-guide.md) when preparing the merge request.
 EOF
 }
 

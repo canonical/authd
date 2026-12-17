@@ -873,17 +873,17 @@ Before following the steps below, make sure you're familiar with the
    patch file under `debian/patches/ubuntu-authd/` instead of adding another
    patch for the same change. Add a new patch only when the change is not
    covered by an existing patch.
-2. Add a Debian changelog entry describing the authd patch changes and any
-   package adjustments.
-3. Create the merge request(s) for the patch changes and the corresponding
-   changelog entry.
+2. Open a Salsa merge request targeting `ubuntu/noble-authd` for the patch
+   changes only. Leave out `debian/changelog` changes. The release changelog
+   is generated from the merged commits after testing and review.
 
 ### Test before merging
 
-1. Use a versioned `~wip` suffix (for example, `~wip1`) in the Debian package
-   version for the test build, then build the binary package in a clean Noble
-   build environment and check it with lintian. Increment the suffix for
-   subsequent test builds.
+1. Use a temporary Debian changelog entry with a versioned `~wip` suffix
+   (for example, `~wip1`) for test builds only. Do not commit this entry to the
+   Salsa merge request branch. Build the binary package in a clean Noble build
+   environment and check it with lintian. Increment the suffix for subsequent
+   test builds.
 2. Publish the test package to the
    [authd-dev PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-dev)
    and wait for the Noble builds and package publication to complete.
@@ -893,19 +893,35 @@ Before following the steps below, make sure you're familiar with the
    suite).
 4. Wait for the e2e-tests workflow to complete and verify that it passes the
    authd GDM login flow.
-5. Remove the `~wip` suffix from the Debian package version and commit the
-   finalized changelog entry before merging.
+5. Discard the temporary changelog changes and merge the patch merge request
+   after approval.
 
 ### Release after merging
 
-1. After the merge request(s) have been merged, build the merged version and
-   publish it to the
+1. Start from the updated `ubuntu/noble-authd` branch. Run `gbp dch`, review
+   the generated entries, and check that the package version is the final
+   version without `~wip`. Commit the entries as `Update changelog`.
+2. With no other pending changes, finalize the changelog for Noble and tag
+   the release commit:
+
+   ```shell
+   dch -r "" --distribution noble &&
+     git commit -m "Upload to noble" debian/changelog &&
+     gbp buildpackage --git-tag-only --git-ignore-new
+   ```
+
+   Push the release commits and tag to the upstream Salsa repository.
+   If you cannot push to `ubuntu/noble-authd`, submit the two release commits
+   in a follow-up Salsa merge request targeting `ubuntu/noble-authd`. Push
+   the tag to the same Salsa fork and mention its name in the merge request
+   so the maintainer can publish it upstream.
+3. Build from the tagged release and publish it to the
    [authd-edge PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd-edge).
-2. Wait for the Noble build and package publication to complete, then repeat
+4. Wait for the Noble build and package publication to complete, then repeat
    the installation and GDM validation using the authd-edge PPA.
-3. Once the edge package has been validated, copy it to the
+5. Once the edge package has been validated, copy it to the
    [authd stable PPA](https://launchpad.net/~ubuntu-enterprise-desktop/+archive/ubuntu/authd)
    and select **Rebuild the copied sources** so that Launchpad builds every
    architecture enabled in the stable PPA.
-4. Wait for every enabled-architecture build and package publication to
+6. Wait for every enabled-architecture build and package publication to
    complete successfully in the stable PPA.
