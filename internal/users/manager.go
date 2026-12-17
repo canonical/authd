@@ -51,24 +51,41 @@ type Manager struct {
 	// state changes that must be serialized with authenticated updates.
 	userManagementMu sync.Mutex
 
-	db             *db.Manager
-	config         Config
-	preAuthRecords *tempentries.PreAuthUserRecords
-	idGenerator    IDGeneratorIface
+	db                 *db.Manager
+	config             Config
+	preAuthRecords     *tempentries.PreAuthUserRecords
+	idGenerator        IDGeneratorIface
+	subordinateIDFiles []string
+	// renameMu serializes SetUserName's DB update with unchanged authenticated
+	// logins without blocking those logins behind slow operations like SetUserID
+	// chown or DeleteUser home removal. Lock order: userManagementMu -> renameMu.
+	renameMu sync.RWMutex
 }
 
 // ErrUserLocked is returned when an authenticated update targets a locked user.
 var ErrUserLocked = errors.New("user is locked")
 
+// ErrLocalNameRequired is returned when a login does not use the locally set username.
+var ErrLocalNameRequired = errors.New("login requires the locally set username")
+
 type options struct {
-	idGenerator  IDGeneratorIface
-	preAuthStore systemd.DescriptorStore
+	idGenerator        IDGeneratorIface
+	preAuthStore       systemd.DescriptorStore
+	subordinateIDFiles []string
 }
 
 // WithPreAuthStore supplies a descriptor store. This option is useful in tests.
 func WithPreAuthStore(store systemd.DescriptorStore) Option {
 	return func(o *options) {
 		o.preAuthStore = store
+	}
+}
+
+// WithSubordinateIDFiles overrides the /etc/subuid and /etc/subgid paths.
+// This option is useful in tests.
+func WithSubordinateIDFiles(files ...string) Option {
+	return func(o *options) {
+		o.subordinateIDFiles = files
 	}
 }
 
@@ -90,6 +107,9 @@ func NewManager(config Config, dbDir string, args ...Option) (m *Manager, err er
 	opts := &options{}
 	for _, arg := range args {
 		arg(opts)
+	}
+	if opts.subordinateIDFiles == nil {
+		opts.subordinateIDFiles = []string{"/etc/subuid", "/etc/subgid"}
 	}
 
 	if opts.idGenerator == nil {
@@ -137,8 +157,9 @@ func NewManager(config Config, dbDir string, args ...Option) (m *Manager, err er
 	}
 
 	m = &Manager{
-		config:      config,
-		idGenerator: opts.idGenerator,
+		config:             config,
+		idGenerator:        opts.idGenerator,
+		subordinateIDFiles: opts.subordinateIDFiles,
 	}
 
 	m.db, err = db.New(dbDir)
@@ -188,21 +209,23 @@ func (m *Manager) Stop() error {
 // UpdateUser updates the user information in the db.
 // It permits updates to locked accounts. Use UpdateAuthenticatedUser after authentication.
 func (m *Manager) UpdateUser(u types.UserInfo) error {
-	return m.updateUser(&u, false)
+	return m.updateUser(&u, false, "")
 }
 
-// UpdateAuthenticatedUser updates user information after authentication and
-// verifies that the account is not locked. Before writing, it rechecks the
-// identity and lock state while holding the user-management lock.
-// It returns the selected account.
-func (m *Manager) UpdateAuthenticatedUser(u types.UserInfo) (types.UserInfo, error) {
-	if err := m.updateUser(&u, true); err != nil {
+// UpdateAuthenticatedUser updates and returns the selected account. It rejects
+// locked accounts and requires the original login to use any locally set name.
+func (m *Manager) UpdateAuthenticatedUser(u types.UserInfo, loginNames ...string) (types.UserInfo, error) {
+	loginName := u.Name
+	if len(loginNames) != 0 {
+		loginName = loginNames[0]
+	}
+	if err := m.updateUser(&u, true, strings.ToLower(loginName)); err != nil {
 		return types.UserInfo{}, err
 	}
 	return u, nil
 }
 
-func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
+func (m *Manager) updateUser(u *types.UserInfo, authenticated bool, loginName string) (err error) {
 	defer decorate.OnError(&err, "failed to update user %q", u.Name)
 
 	log.Debugf(context.TODO(), "Updating user %q", u.Name)
@@ -219,6 +242,8 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 
 	var oldUserInfo *types.UserInfo
 	var oldRow db.UserRow
+	var hasLocalName, legacyPrimaryGroup bool
+	var primaryGID uint32
 	var pendingDiffs []string
 	var conflictingProviderUsernameOwner string
 	reportProviderUsernameConflict := func() {
@@ -258,11 +283,39 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 			}
 			return true, nil
 		}
-		if rejectLocked && row.Locked {
+		hasLocalName = row.NameIsLocalOverride
+		if authenticated && hasLocalName && loginName != row.Name {
+			return false, fmt.Errorf("user %q was renamed to %q: %w", loginName, row.Name, ErrLocalNameRequired)
+		}
+
+		if authenticated && row.Locked {
 			return false, fmt.Errorf("user %q is locked: %w", row.Name, ErrUserLocked)
 		}
 
-		u.Groups = append([]types.GroupInfo{{Name: u.Name, UGID: u.Name}}, request.Groups...)
+		primaryGroup := types.GroupInfo{Name: u.Name, UGID: u.Name}
+		if hasLocalName {
+			// A renamed user may have a shared primary group or a system GID.
+			// Keep it rather than creating a new private group and changing the GID.
+			primaryGID = row.GID
+			primaryGroup = types.GroupInfo{}
+			for _, g := range oldUserInfo.Groups {
+				if g.GID == nil || *g.GID != primaryGID {
+					continue
+				}
+				if !slices.ContainsFunc(request.Groups, func(other types.GroupInfo) bool {
+					return other.UGID != "" && (other.UGID == g.UGID || (g.UGID == "" && other.Name == g.Name))
+				}) {
+					primaryGroup = g
+				}
+				break
+			}
+		}
+		legacyPrimaryGroup = primaryGroup.Name != "" && primaryGroup.UGID == ""
+		if primaryGroup.Name == "" {
+			u.Groups = slices.Clone(request.Groups)
+		} else {
+			u.Groups = append([]types.GroupInfo{primaryGroup}, request.Groups...)
+		}
 		if oldUserInfo == nil {
 			if u.ProviderUsername == "" {
 				u.ProviderUsername = request.Name
@@ -323,14 +376,28 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 		return true, nil
 	}
 
-	// Avoid waiting on registration when nothing changed.
+	// Avoid waiting on slow management operations (such as SetUserID chown or
+	// DeleteUser home removal) when nothing changed. Authenticated logins still
+	// recheck under renameMu.RLock so a concurrent SetUserName cannot slip past.
 	needsUpdate, err := checkUserNeedsUpdate(false)
 	if err != nil {
 		return err
 	}
 	if !needsUpdate {
-		reportProviderUsernameConflict()
-		return nil
+		if !authenticated {
+			reportProviderUsernameConflict()
+			return nil
+		}
+		m.renameMu.RLock()
+		needsUpdate, err = checkUserNeedsUpdate(true)
+		m.renameMu.RUnlock()
+		if err != nil {
+			return err
+		}
+		if !needsUpdate {
+			reportProviderUsernameConflict()
+			return nil
+		}
 	}
 
 	m.userManagementMu.Lock()
@@ -361,8 +428,14 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	// Pick a short name only after selecting the identity, and only for a new
 	// account. A collision must not redirect the login to the name's owner.
 	if oldUserInfo == nil {
-		if err := m.maybeShortenUsername(lockedEntries, u); err != nil {
+		homeChecked, err := m.maybeShortenUsername(lockedEntries, u)
+		if err != nil {
 			return err
+		}
+		if !homeChecked {
+			if err := m.checkHomeDirForNewUser(lockedEntries, u.Dir); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -485,13 +558,21 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	var groupRows []db.GroupRow
 	var localGroups []string
 	var newGroups []types.GroupInfo
-	userPrivateGroup := &u.Groups[0]
+	var userPrivateGroup *types.GroupInfo
+	if !hasLocalName {
+		userPrivateGroup = &u.Groups[0]
+	}
 	for i := range u.Groups {
 		g := &u.Groups[i]
 		if g.Name == "" {
 			return fmt.Errorf("empty group name for user %q", u.Name)
 		}
 
+		// The legacy primary group came from the database, not from the broker.
+		if i == 0 && legacyPrimaryGroup {
+			groupRows = append(groupRows, db.NewGroupRow(g.Name, primaryGID, ""))
+			continue
+		}
 		if g.UGID == "" {
 			// An empty UGID means that the group is local, i.e. it's not stored in the database but expected to be
 			// already present in /etc/group.
@@ -559,15 +640,18 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	var oldLocalGroups []string
 	if oldUserInfo != nil {
 		for _, g := range oldUserInfo.Groups {
-			if g.UGID != "" {
-				// A non-empty UGID means that it's an authd group
+			if g.GID != nil {
+				// Legacy authd groups may not have a UGID.
 				continue
 			}
 			oldLocalGroups = append(oldLocalGroups, g.Name)
 		}
 	}
 
-	userRow := db.NewUserRow(u.Name, u.UID, *userPrivateGroup.GID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.ProviderID, u.ProviderUsername)
+	if userPrivateGroup != nil {
+		primaryGID = *userPrivateGroup.GID
+	}
+	userRow := db.NewUserRow(u.Name, u.UID, primaryGID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.ProviderID, u.ProviderUsername)
 
 	if err = m.db.UpdateUserEntry(userRow, groupRows, localGroups); err != nil {
 		return err
@@ -586,20 +670,17 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	return nil
 }
 
-// maxShortUsernameLength matches Linux NAME_MAX (255 bytes) so shortened names
-// remain valid single path components for /home/<name>.
-const maxShortUsernameLength = 255
-
 var shortUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_.-]*\$?$`)
 
 // maybeShortenUsername is called for new accounts with both account locks held.
-func (m *Manager) maybeShortenUsername(lockedEntries *localentries.UserDBLocked, u *types.UserInfo) error {
+// It reports whether the resulting u.Dir was already checked for conflicts.
+func (m *Manager) maybeShortenUsername(lockedEntries *localentries.UserDBLocked, u *types.UserInfo) (bool, error) {
 	if !m.ShortUsernameAllowed() || u.Name != u.ProviderUsername {
-		return nil
+		return false, nil
 	}
 	shortName, domain, _ := strings.Cut(u.Name, "@")
-	if domain == "" || len(shortName) > maxShortUsernameLength || !shortUsernamePattern.MatchString(shortName) {
-		return nil
+	if domain == "" || len(shortName) > types.MaxUserNameLength || !shortUsernamePattern.MatchString(shortName) {
+		return false, nil
 	}
 
 	shortDir := ""
@@ -610,7 +691,7 @@ func (m *Manager) maybeShortenUsername(lockedEntries *localentries.UserDBLocked,
 
 	available, err := m.shortUsernameAvailable(lockedEntries, shortName, shortDir, u.Groups[1:])
 	if err != nil || !available {
-		return err
+		return false, err
 	}
 
 	if shortDir != "" {
@@ -618,6 +699,97 @@ func (m *Manager) maybeShortenUsername(lockedEntries *localentries.UserDBLocked,
 	}
 	u.Name = shortName
 	u.Groups[0] = types.GroupInfo{Name: shortName, UGID: shortName}
+	return shortDir != "", nil
+}
+
+// homeDirOwner returns the name of another account assigned to dir, or "".
+// When excludeUID is non-zero, the matching authd account is ignored.
+func (m *Manager) homeDirOwner(lockedEntries *localentries.UserDBLocked, dir, excludeName string, excludeUID uint32) (string, error) {
+	if dir == "" || isSharedPlaceholderHome(dir) {
+		return "", nil
+	}
+
+	dbUsers, err := m.db.AllUsers()
+	if err != nil {
+		return "", err
+	}
+	for _, u := range dbUsers {
+		if (excludeUID != 0 && u.UID == excludeUID) || isSharedPlaceholderHome(u.Dir) {
+			continue
+		}
+		if sameHomeDir(dir, u.Dir) {
+			return u.Name, nil
+		}
+	}
+	localUsers, err := lockedEntries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	for _, u := range localUsers {
+		if isSharedPlaceholderHome(u.Dir) {
+			continue
+		}
+		if sameHomeDir(dir, u.Dir) {
+			return u.Name, nil
+		}
+	}
+	nssUsers, err := lockedEntries.GetUserEntries()
+	if err != nil {
+		return "", err
+	}
+	for _, u := range nssUsers {
+		if (excludeUID != 0 && u.UID == excludeUID && u.Name == excludeName) || isSharedPlaceholderHome(u.Dir) {
+			continue
+		}
+		if sameHomeDir(dir, u.Dir) {
+			return u.Name, nil
+		}
+	}
+	return "", nil
+}
+
+func (m *Manager) checkHomeDirAssignedToAnotherUser(lockedEntries *localentries.UserDBLocked, dir, excludeName string, excludeUID uint32) error {
+	owner, err := m.homeDirOwner(lockedEntries, dir, excludeName, excludeUID)
+	if err != nil {
+		return err
+	}
+	if owner != "" {
+		return fmt.Errorf("home directory %q is already assigned to user %q", dir, owner)
+	}
+	return nil
+}
+
+// checkHomeDirForNewUser rejects a new account whose home collides with a
+// renamed authd account's retained home or a local /etc/passwd account.
+// Non-renamed remote accounts may intentionally share a home directory.
+func (m *Manager) checkHomeDirForNewUser(lockedEntries *localentries.UserDBLocked, dir string) error {
+	if dir == "" || isSharedPlaceholderHome(dir) {
+		return nil
+	}
+	dbUsers, err := m.db.AllUsers()
+	if err != nil {
+		return err
+	}
+	for _, u := range dbUsers {
+		if !u.NameIsLocalOverride || isSharedPlaceholderHome(u.Dir) {
+			continue
+		}
+		if sameHomeDir(dir, u.Dir) {
+			return fmt.Errorf("home directory %q is already assigned to user %q", dir, u.Name)
+		}
+	}
+	localUsers, err := lockedEntries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, u := range localUsers {
+		if isSharedPlaceholderHome(u.Dir) {
+			continue
+		}
+		if sameHomeDir(dir, u.Dir) {
+			return fmt.Errorf("home directory %q is already assigned to user %q", dir, u.Name)
+		}
+	}
 	return nil
 }
 
@@ -625,7 +797,7 @@ func (m *Manager) shortUsernameAvailable(lockedEntries *localentries.UserDBLocke
 	if slices.ContainsFunc(groups, func(g types.GroupInfo) bool { return g.Name == name || g.UGID == name }) {
 		return false, nil
 	}
-	if _, err := m.db.UserByLoginName(name); !errors.Is(err, db.NoDataFoundError{}) {
+	if _, err := m.db.UserByNameOrProviderUsername(name); !errors.Is(err, db.NoDataFoundError{}) {
 		return false, err
 	}
 	if _, err := m.findGroup(types.GroupInfo{Name: name, UGID: name}); !errors.Is(err, db.NoDataFoundError{}) {
@@ -651,22 +823,9 @@ func (m *Manager) shortUsernameAvailable(lockedEntries *localentries.UserDBLocke
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
-		dbUsers, err := m.db.AllUsers()
-		if err != nil {
+		owner, err := m.homeDirOwner(lockedEntries, shortDir, "", 0)
+		if err != nil || owner != "" {
 			return false, err
-		}
-		nssUsers, err := lockedEntries.GetUserEntries()
-		if err != nil {
-			return false, err
-		}
-		target := resolvePathForComparison(shortDir)
-		overlapsHome := func(dir string) bool {
-			return dir != "" && pathsOverlap(target, resolvePathForComparison(dir))
-		}
-		if slices.ContainsFunc(users, func(u types.UserEntry) bool { return overlapsHome(u.Dir) }) ||
-			slices.ContainsFunc(nssUsers, func(u types.UserEntry) bool { return overlapsHome(u.Dir) }) ||
-			slices.ContainsFunc(dbUsers, func(u db.UserRow) bool { return overlapsHome(u.Dir) }) {
-			return false, nil
 		}
 	}
 	localGroups, err := lockedEntries.GetLocalGroupEntries()
@@ -693,12 +852,63 @@ func pathsOverlap(a, b string) bool {
 	return pathIsSameOrDescendant(a, b) || pathIsSameOrDescendant(b, a)
 }
 
-func pathIsSameOrDescendant(parent, child string) bool {
-	rel, err := filepath.Rel(parent, child)
-	if err != nil {
+// sameHomeDir reports whether two home paths overlap (same directory, ancestor,
+// or descendant), even when the final components do not exist yet and an
+// existing ancestor is accessed through a bind mount or symlink.
+func sameHomeDir(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	if pathsOverlap(cleanA, cleanB) {
+		return true
+	}
+	resolvedA := resolvePathForComparison(a)
+	resolvedB := resolvePathForComparison(b)
+	if resolvedA == string(os.PathSeparator) || resolvedB == string(os.PathSeparator) {
+		return false
+	}
+	if pathsOverlap(resolvedA, resolvedB) {
+		return true
+	}
+	infoA, suffixA, okA := existingHomeAncestor(resolvedA)
+	if !okA {
+		return false
+	}
+	infoB, suffixB, okB := existingHomeAncestor(resolvedB)
+	if !okB {
+		return false
+	}
+	if os.SameFile(infoA, infoB) {
+		return suffixA == "" || suffixB == "" ||
+			pathsOverlap(filepath.Join(string(os.PathSeparator), suffixA), filepath.Join(string(os.PathSeparator), suffixB))
+	}
+	if suffixA == "" && hasSameFileAncestor(infoA, resolvedB) {
+		return true
+	}
+	return suffixB == "" && hasSameFileAncestor(infoB, resolvedA)
+}
+
+func existingHomeAncestor(path string) (os.FileInfo, string, bool) {
+	path = filepath.Clean(path)
+	for current := path; ; {
+		if info, err := os.Stat(current); err == nil {
+			suffix, err := filepath.Rel(current, path)
+			if err != nil {
+				return nil, "", false
+			}
+			if suffix == "." {
+				suffix = ""
+			}
+			return info, suffix, true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil, "", false
+		}
+		current = parent
+	}
 }
 
 // resolvePathForComparison resolves symlinks (including dangling targets and
@@ -1174,11 +1384,20 @@ func (m *Manager) SetHomeDir(name, home string) (resp *SetHomeDirResp, err error
 		return nil, err
 	}
 
+	lockedEntries, unlockEntries, err := localentries.WithUserDBLock()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, unlockEntries()) }()
+
 	// Refuse to overwrite an existing path at the destination.
 	if _, err = os.Lstat(home); err == nil {
 		return nil, fmt.Errorf("new home directory '%s' already exists", home)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("could not check new home directory '%s': %w", home, err)
+	}
+	if err = m.checkHomeDirAssignedToAnotherUser(lockedEntries, home, name, oldUser.UID); err != nil {
+		return nil, err
 	}
 
 	// If the current home directory does not exist, only update the database
@@ -1220,6 +1439,236 @@ func (m *Manager) SetHomeDir(name, home string) (resp *SetHomeDirResp, err error
 	resp.HomeDirMoved = true
 
 	return resp, nil
+}
+
+// SetUserNameResp reports the canonical names and any other effects of the rename.
+type SetUserNameResp struct {
+	OldName, NewName    string
+	PrivateGroupRenamed bool
+	Warnings            []string
+}
+
+// SetUserName sets the Unix name of the account matching oldName. It keeps the
+// account's provider identity and does not move its home directory.
+func (m *Manager) SetUserName(oldName, newName string) (resp SetUserNameResp, err error) {
+	if oldName == "" {
+		return resp, errors.New("empty old username")
+	}
+	// Lowercase before validating because some Unicode characters expand in
+	// UTF-8 byte length when lowercased (for example U+023A -> U+2C65).
+	newName = strings.ToLower(newName)
+	if err := types.ValidateUserName(newName); err != nil {
+		return resp, err
+	}
+
+	m.userManagementMu.Lock()
+	defer m.userManagementMu.Unlock()
+
+	oldUser, err := m.db.UserByLoginName(strings.ToLower(oldName))
+	if err != nil {
+		return resp, err
+	}
+	oldName = oldUser.Name
+	if newName == oldName {
+		return resp, errors.New("old and new usernames are the same")
+	}
+	if oldUser.ProviderID == "" || oldUser.BrokerID == "" {
+		return resp, fmt.Errorf("cannot rename user %q because it has no stable provider ID", oldName)
+	}
+	if oldUser.ProviderUsername == "" {
+		return resp, fmt.Errorf("cannot rename user %q because it has no stored provider username; log in again before renaming it", oldName)
+	}
+	if owner, err := m.db.UserLoginNameConflict(newName, oldUser.UID); err != nil {
+		return resp, err
+	} else if owner != "" {
+		return resp, fmt.Errorf("username %q already in use by user %q", newName, owner)
+	}
+	// A downgraded daemon may have created an exact name that shadows an
+	// alias. A rollback would not be able to restore that conflicting name.
+	if owner, err := m.db.UserLoginNameConflict(oldName, oldUser.UID); err != nil {
+		return resp, err
+	} else if owner != "" {
+		return resp, fmt.Errorf("cannot rename user %q while its name is also used by user %q", oldName, owner)
+	}
+	if _, reserved := m.preAuthRecords.ReservationUID(newName); reserved {
+		return resp, fmt.Errorf("username %q is held by a pre-authentication connection", newName)
+	}
+
+	lockedEntries, unlockEntries, err := localentries.WithUserDBLock()
+	if err != nil {
+		return resp, err
+	}
+	defer func() { err = errors.Join(err, unlockEntries()) }()
+
+	ownAlias := newName == oldUser.ProviderUsername && !oldUser.NameIsLocalOverride
+	unique, err := renameUserNameAvailable(lockedEntries, newName, oldUser, ownAlias)
+	if err != nil {
+		return resp, err
+	}
+	if !unique {
+		return resp, fmt.Errorf("username %q already exists in the system", newName)
+	}
+	if err := proc.CheckUserBusy(oldName, oldUser.UID); err != nil {
+		return resp, err
+	}
+
+	groupOldName := oldName
+	if owned, err := isOwnedInSystem(lockedEntries, oldName, oldUser.UID); err != nil {
+		return resp, err
+	} else if !owned {
+		// A local /etc/passwd account or another NSS source shadows oldName;
+		// its group memberships must stay untouched.
+		groupOldName = ""
+	}
+
+	providerAlias := ""
+	if !oldUser.NameIsLocalOverride && oldUser.ProviderUsername != oldName {
+		// An exact Unix name, a local /etc/passwd account, or another NSS
+		// source can shadow the alias.
+		owner, err := m.db.UserByLoginName(oldUser.ProviderUsername)
+		if err != nil {
+			return resp, err
+		}
+		if owner.UID == oldUser.UID {
+			owned, err := isOwnedInSystem(lockedEntries, oldUser.ProviderUsername, oldUser.UID)
+			if err != nil {
+				return resp, err
+			}
+			if owned {
+				providerAlias = oldUser.ProviderUsername
+			}
+		}
+	}
+
+	if err := m.checkSubordinateIDRename(oldName, providerAlias, newName); err != nil {
+		return resp, err
+	}
+
+	primaryGroup, err := m.db.GroupByID(oldUser.GID)
+	if err != nil && !errors.Is(err, db.NoDataFoundError{}) {
+		return resp, err
+	}
+	renamePrivateGroup := db.IsPrivateGroupForUser(primaryGroup, oldUser)
+	if renamePrivateGroup {
+		primaryUsers, err := m.usersWithPrimaryGroup(primaryGroup.GID)
+		if err != nil {
+			return resp, err
+		}
+		groupWithMembers, err := m.db.GroupWithMembersByID(primaryGroup.GID)
+		if err != nil {
+			return resp, err
+		}
+		if slices.ContainsFunc(primaryUsers, func(name string) bool { return name != oldName }) ||
+			slices.ContainsFunc(groupWithMembers.Users, func(name string) bool { return name != oldName }) {
+			// Another user shares this group, so it is not private.
+			renamePrivateGroup = false
+		}
+	}
+	if renamePrivateGroup {
+		if _, err := m.findGroup(types.GroupInfo{Name: newName, UGID: newName}); err == nil {
+			return resp, fmt.Errorf("group name %q already in use in the database", newName)
+		} else if !errors.Is(err, db.NoDataFoundError{}) {
+			return resp, err
+		}
+		unique, err := renameGroupNameAvailable(lockedEntries, newName, primaryGroup, ownAlias)
+		if err != nil {
+			return resp, err
+		}
+		if !unique {
+			return resp, fmt.Errorf("group name %q already exists in the system", newName)
+		}
+	} else if primaryGroup.GID == oldUser.GID &&
+		db.IsPrivateGroupForUser(primaryGroup, db.UserRow{Name: newName, GID: oldUser.GID}) {
+		// Prevent turning a shared primary group into a name/UGID match that a
+		// later rename would misclassify as private and rename.
+		return resp, fmt.Errorf("cannot rename user %q to %q because it matches non-private primary group %q",
+			oldName, newName, primaryGroup.Name)
+	}
+
+	m.renameMu.Lock()
+	err = m.db.SetUserName(oldName, newName, true, renamePrivateGroup)
+	if err == nil {
+		// A failed group-file write leaves that file untouched. Undo the database
+		// rename, including the previous override flag and private-group decision,
+		// before returning the error.
+		if err = lockedEntries.RenameUserInGroups(groupOldName, providerAlias, newName); err != nil {
+			if rollbackErr := m.db.SetUserName(newName, oldName, oldUser.NameIsLocalOverride, renamePrivateGroup); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("could not restore username %q in the database (still named %q): %w",
+					oldName, newName, rollbackErr))
+			}
+		}
+	}
+	m.renameMu.Unlock()
+	if err != nil {
+		return SetUserNameResp{}, err
+	}
+	resp = SetUserNameResp{OldName: oldName, NewName: newName, PrivateGroupRenamed: renamePrivateGroup}
+
+	if slices.Contains(strings.Split(filepath.Clean(oldUser.Dir), string(os.PathSeparator)), oldName) {
+		resp.Warnings = append(resp.Warnings, fmt.Sprintf(
+			"Warning: the home directory %q still refers to the old username. It was not renamed to avoid data loss.", oldUser.Dir))
+	}
+	return resp, nil
+}
+
+// isOwnedInSystem reports whether name belongs to uid in the system user
+// database. A local /etc/passwd account or another NSS account with the same
+// name shadows the authd account.
+func isOwnedInSystem(lockedEntries *localentries.UserDBLocked, name string, uid uint32) (bool, error) {
+	localUsers, err := lockedEntries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if slices.ContainsFunc(localUsers, func(u types.UserEntry) bool { return u.Name == name }) {
+		return false, nil
+	}
+	u, err := user.Lookup(name)
+	var unknown user.UnknownUserError
+	switch {
+	case errors.As(err, &unknown):
+		return true, nil
+	case err != nil:
+		return false, err
+	case u.Uid == strconv.FormatUint(uint64(uid), 10):
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func renameUserNameAvailable(entries *localentries.UserDBLocked, name string, oldUser db.UserRow, ownAlias bool) (bool, error) {
+	localUsers, err := entries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if slices.ContainsFunc(localUsers, func(u types.UserEntry) bool { return u.Name == name }) {
+		return false, nil
+	}
+
+	unique, err := entries.IsUniqueUserName(name)
+	if err != nil || unique || !ownAlias {
+		return unique, err
+	}
+	// NSS may have returned the account's own provider alias.
+	u, err := user.Lookup(name)
+	return err == nil && u.Username == oldUser.Name && u.Uid == strconv.FormatUint(uint64(oldUser.UID), 10), nil
+}
+
+func renameGroupNameAvailable(entries *localentries.UserDBLocked, name string, oldGroup db.GroupRow, ownAlias bool) (bool, error) {
+	localGroups, err := entries.GetLocalGroupEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if slices.ContainsFunc(localGroups, func(g types.GroupEntry) bool { return g.Name == name }) {
+		return false, nil
+	}
+
+	unique, err := entries.IsUniqueGroupName(name)
+	if err != nil || unique || !ownAlias {
+		return unique, err
+	}
+	g, err := user.LookupGroup(name)
+	return err == nil && g.Name == oldGroup.Name && g.Gid == strconv.FormatUint(uint64(oldGroup.GID), 10), nil
 }
 
 // LockUser sets the "locked" field to true for the given user.
@@ -1270,6 +1719,15 @@ func (m *Manager) DeleteUser(username string, removeHome bool) (_ types.LoginIde
 	}
 	defer func() { err = errors.Join(err, unlockEntries()) }()
 
+	// Check for shared or nested home directories (including across symlinked
+	// parents) before mutating any state so a refusal leaves both accounts,
+	// their local group memberships, and files untouched.
+	if removeHome && userRow.Dir != "" {
+		if err := m.checkHomeDirSafeToRemove(lockedEntries, userRow.Dir, userRow.Name, userRow.UID); err != nil {
+			return types.LoginIdentity{}, fmt.Errorf("cannot remove home directory %q for user %q: %w", userRow.Dir, userRow.Name, err)
+		}
+	}
+
 	// Remove the user from any local groups they are a member of.
 	_, _, localGroups, err := m.db.UserWithGroups(userRow.Name)
 	if err != nil {
@@ -1283,13 +1741,13 @@ func (m *Manager) DeleteUser(username string, removeHome bool) (_ types.LoginIde
 		return types.LoginIdentity{}, err
 	}
 
-	// Delete the user's primary group only if no remaining user has it as primary.
+	// Delete the user's primary group only if authd manages it and no remaining user has it as primary.
 	primaryUserNames, err := m.usersWithPrimaryGroup(userRow.GID)
 	if err != nil {
 		return types.LoginIdentity{}, fmt.Errorf("failed to check for users with primary group for user %q: %w", userRow.Name, err)
 	}
 	if len(primaryUserNames) == 0 {
-		if err := m.db.DeleteGroup(userRow.GID); err != nil {
+		if err := m.db.DeleteGroup(userRow.GID); err != nil && !errors.Is(err, db.NoDataFoundError{}) {
 			return types.LoginIdentity{}, fmt.Errorf("failed to delete primary group for user %q: %w", userRow.Name, err)
 		}
 	}
@@ -1301,6 +1759,220 @@ func (m *Manager) DeleteUser(username string, removeHome bool) (_ types.LoginIde
 	}
 
 	return loginIdentityFromUserRow(userRow), nil
+}
+
+// checkHomeDirSafeToRemove rejects recursive removal of dir when it is not an
+// absolute normalized path, resolves to "/", or matches or contains another
+// authd, local /etc/passwd, or NSS account's home.
+// Resolved paths are used for comparison only; callers remove the original dir.
+func (m *Manager) checkHomeDirSafeToRemove(lockedEntries *localentries.UserDBLocked, dir, excludeName string, excludeUID uint32) error {
+	if !filepath.IsAbs(dir) {
+		return errors.New("refusing to remove relative home directory")
+	}
+	targetClean := filepath.Clean(dir)
+	if targetClean == string(os.PathSeparator) {
+		return errors.New("refusing to remove root directory")
+	}
+	// Resolve symlinks on the raw path before cleaning so "symlink/../other"
+	// matches what os.RemoveAll actually traverses.
+	targetResolved := resolvePathForComparison(dir)
+	if targetResolved == string(os.PathSeparator) {
+		return errors.New("refusing to remove root directory")
+	}
+	targetInfo, targetStatErr := os.Stat(dir)
+	mountEntries, mountErr := readMountInfo()
+
+	conflicts := func(otherDir string) bool {
+		if otherDir == "" {
+			return false
+		}
+		otherClean := filepath.Clean(otherDir)
+		if pathIsSameOrDescendant(otherClean, targetClean) {
+			return true
+		}
+		otherResolved := resolvePathForComparison(otherDir)
+		if pathIsSameOrDescendant(otherResolved, targetResolved) {
+			return true
+		}
+		if targetStatErr == nil &&
+			(hasSameFileAncestor(targetInfo, otherDir) ||
+				(otherResolved != otherClean && hasSameFileAncestor(targetInfo, otherResolved))) {
+			return true
+		}
+		if mountErr == nil &&
+			(bindMountConflict(mountEntries, targetResolved, otherResolved) ||
+				bindMountConflict(mountEntries, targetClean, otherClean)) {
+			return true
+		}
+		return false
+	}
+
+	dbUsers, err := m.db.AllUsers()
+	if err != nil {
+		return err
+	}
+	for _, u := range dbUsers {
+		if u.UID == excludeUID {
+			continue
+		}
+		if conflicts(u.Dir) {
+			return fmt.Errorf("path is used by or contains home directory of user %q", u.Name)
+		}
+	}
+
+	// Local /etc/passwd entries survive authd DeleteUser even if they share a UID.
+	localUsers, err := lockedEntries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, u := range localUsers {
+		if conflicts(u.Dir) {
+			return fmt.Errorf("path is used by or contains home directory of user %q", u.Name)
+		}
+	}
+
+	nssUsers, err := lockedEntries.GetUserEntries()
+	if err != nil {
+		return err
+	}
+	for _, u := range nssUsers {
+		if u.Name == excludeName && u.UID == excludeUID {
+			continue
+		}
+		if conflicts(u.Dir) {
+			return fmt.Errorf("path is used by or contains home directory of user %q", u.Name)
+		}
+	}
+	return nil
+}
+
+// isSharedPlaceholderHome reports homes that system and temporary accounts
+// intentionally share.
+func isSharedPlaceholderHome(dir string) bool {
+	switch filepath.Clean(dir) {
+	case "/nonexistent", "/var/empty", "/", "/dev/null":
+		return true
+	default:
+		return false
+	}
+}
+
+// mountInfoEntry is the subset of a /proc/self/mountinfo line needed to map a
+// path to its location on the underlying filesystem.
+type mountInfoEntry struct {
+	majorMinor string
+	root       string
+	mountPoint string
+}
+
+func readMountInfo() ([]mountInfoEntry, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	return parseMountInfo(string(data)), nil
+}
+
+func parseMountInfo(content string) []mountInfoEntry {
+	var entries []mountInfoEntry
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		entries = append(entries, mountInfoEntry{
+			majorMinor: fields[2],
+			root:       unescapeMountInfoPath(fields[3]),
+			mountPoint: filepath.Clean(unescapeMountInfoPath(fields[4])),
+		})
+	}
+	return entries
+}
+
+func unescapeMountInfoPath(path string) string {
+	if !strings.Contains(path, `\`) {
+		return path
+	}
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' && i+3 < len(path) &&
+			path[i+1] >= '0' && path[i+1] <= '3' &&
+			path[i+2] >= '0' && path[i+2] <= '7' &&
+			path[i+3] >= '0' && path[i+3] <= '7' {
+			b.WriteByte((path[i+1]-'0')<<6 | (path[i+2]-'0')<<3 | (path[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
+}
+
+func mountInfoFor(entries []mountInfoEntry, path string) (mountInfoEntry, bool) {
+	var best mountInfoEntry
+	found := false
+	for _, entry := range entries {
+		if !pathIsSameOrDescendant(path, entry.mountPoint) {
+			continue
+		}
+		if !found || len(entry.mountPoint) >= len(best.mountPoint) {
+			best = entry
+			found = true
+		}
+	}
+	return best, found
+}
+
+// superblockPath maps an absolute path to its location on the underlying
+// filesystem so paths reached through a bind mount become comparable.
+func superblockPath(entries []mountInfoEntry, path string) (majorMinor, superPath string, ok bool) {
+	entry, ok := mountInfoFor(entries, path)
+	if !ok {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(entry.mountPoint, path)
+	if err != nil {
+		return "", "", false
+	}
+	return entry.majorMinor, filepath.Join(entry.root, rel), true
+}
+
+func bindMountConflict(entries []mountInfoEntry, target, other string) bool {
+	targetDev, targetPath, ok := superblockPath(entries, filepath.Clean(target))
+	if !ok {
+		return false
+	}
+	otherDev, otherPath, ok := superblockPath(entries, filepath.Clean(other))
+	if !ok || otherDev != targetDev {
+		return false
+	}
+	return pathIsSameOrDescendant(otherPath, targetPath)
+}
+
+// hasSameFileAncestor reports whether path or one of its existing ancestors
+// refers to the same directory as info. This catches bind mounts where two
+// paths have different names but share a directory inode.
+func hasSameFileAncestor(info os.FileInfo, path string) bool {
+	for current := filepath.Clean(path); ; {
+		if currentInfo, err := os.Stat(current); err == nil && os.SameFile(info, currentInfo) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+}
+
+func pathIsSameOrDescendant(candidate, base string) bool {
+	if candidate == base {
+		return true
+	}
+	if base == string(os.PathSeparator) {
+		return strings.HasPrefix(candidate, base)
+	}
+	return strings.HasPrefix(candidate, base+string(os.PathSeparator))
 }
 
 // usersWithPrimaryGroup returns the names of users for which the given GID is
@@ -1349,8 +2021,8 @@ func (m *Manager) UserByName(username string) (types.UserEntry, error) {
 	return userEntryFromUserRow(usr), nil
 }
 
-// UserByLoginName returns an authd user matching either their Unix name
-// or provider username. The returned entry always uses the Unix name.
+// UserByLoginName matches the Unix name or a provider alias that has not been
+// hidden by a local rename. The returned entry always uses the Unix name.
 func (m *Manager) UserByLoginName(username string) (types.UserEntry, error) {
 	usr, err := m.db.UserByLoginName(strings.ToLower(username))
 	if err != nil {
@@ -1359,8 +2031,7 @@ func (m *Manager) UserByLoginName(username string) (types.UserEntry, error) {
 	return userEntryFromUserRow(usr), nil
 }
 
-// LoginIdentityByName returns the identity for a login name, whether it is the
-// Unix name or the provider username.
+// LoginIdentityByName returns the identity for a Unix name or a visible provider alias.
 func (m *Manager) LoginIdentityByName(username string) (types.LoginIdentity, error) {
 	usr, err := m.db.UserByLoginName(strings.ToLower(username))
 	if err != nil {
@@ -1434,12 +2105,12 @@ func (m *Manager) resolveIdentity(sessionUsername, brokerID, providerID, provide
 			return types.LoginIdentity{}, "", fmt.Errorf("failed to resolve provider username: %w", err)
 		}
 
-		identity, err := m.LoginIdentityByName(providerUsername)
+		row, err = m.db.UserByNameOrProviderUsername(providerUsername)
 		switch {
 		case err == nil:
-			byProviderLoginName, hasProviderLoginName = identity, true
+			byProviderLoginName, hasProviderLoginName = loginIdentityFromUserRow(row), true
 			if !hasProviderUsername {
-				byProviderUsername, hasProviderUsername = identity, true
+				byProviderUsername, hasProviderUsername = byProviderLoginName, true
 			}
 		case errors.Is(err, db.NoDataFoundError{}):
 		default:
@@ -1472,7 +2143,7 @@ func (m *Manager) resolveIdentity(sessionUsername, brokerID, providerID, provide
 	}
 
 	if !hasSelected {
-		_, err := m.LoginIdentityByName(newUnixName)
+		_, err := m.db.UserByNameOrProviderUsername(newUnixName)
 		switch {
 		case err == nil:
 			return types.LoginIdentity{}, "", fmt.Errorf("unix name %q is already used by an existing account", newUnixName)
@@ -1559,7 +2230,7 @@ func (m *Manager) UsedUIDs() ([]uint32, error) {
 	return append(uids, reserved...), nil
 }
 
-// GroupByName returns the group matching its exact name or its owner's provider username.
+// GroupByName matches the exact group name or its owner's visible provider alias.
 func (m *Manager) GroupByName(groupname string) (types.GroupEntry, error) {
 	grp, err := m.db.GroupWithMembersByName(strings.ToLower(groupname))
 	if err != nil {
@@ -1661,22 +2332,28 @@ func (m *Manager) RegisterUserPreAuth(name string, owners ...*proc.Process) (uin
 func (m *Manager) RegisterUserPreAuthEntry(loginName string, entry types.UserEntry, owners ...*proc.Process) (_ types.UserEntry, err error) {
 	defer decorate.OnError(&err, "failed to register pre-auth user %q", loginName)
 
-	if stored, err := m.UserByLoginName(loginName); !errors.Is(err, db.NoDataFoundError{}) {
-		return stored, err
+	loginName = strings.ToLower(loginName)
+	if stored, err := m.db.UserByLoginName(loginName); err == nil && !stored.NameIsLocalOverride {
+		return userEntryFromUserRow(stored), nil
+	} else if err != nil && !errors.Is(err, db.NoDataFoundError{}) {
+		return types.UserEntry{}, err
 	}
 
-	// Recheck under the lock in case the account was saved in the meantime.
+	// Recheck under the lock in case an account was just saved or renamed.
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	if stored, err := m.UserByLoginName(loginName); err == nil {
-		return stored, nil
+	if stored, err := m.db.UserByNameOrProviderUsername(loginName); err == nil {
+		if stored.NameIsLocalOverride && stored.Name != loginName {
+			return types.UserEntry{}, fmt.Errorf("user %q: %w", loginName, ErrLocalNameRequired)
+		}
+		return userEntryFromUserRow(stored), nil
 	} else if !errors.Is(err, db.NoDataFoundError{}) {
 		return types.UserEntry{}, err
 	}
 
 	name := strings.ToLower(entry.Name)
-	if name != strings.ToLower(loginName) {
+	if name != loginName {
 		return types.UserEntry{}, fmt.Errorf("broker pre-check name %q does not match requested login name %q", entry.Name, loginName)
 	}
 	entry.Name = name
@@ -1738,8 +2415,11 @@ func (m *Manager) RegisterUserPreAuthEntry(loginName string, entry types.UserEnt
 // full-name profile, even though the account has now been saved under a short name.
 func (m *Manager) ShortNameNeedsNewConnection(loginName, unixName string, uid uint32) bool {
 	loginName = strings.ToLower(loginName)
-	reservedUID, ok := m.preAuthRecords.ReservationUID(loginName)
-	return isShortVersionOfLoginName(loginName, unixName) && ok && reservedUID == uid
+	if !isShortVersionOfLoginName(loginName, unixName) {
+		return false
+	}
+	reservedUID, reserved := m.preAuthRecords.ReservationUID(loginName)
+	return reserved && reservedUID == uid
 }
 
 func isShortVersionOfLoginName(loginName, unixName string) bool {
