@@ -1,6 +1,7 @@
 package localentries_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -624,6 +625,312 @@ func TestValidateChangedGroups(t *testing.T) {
 			require.NoError(t, err, "expected no error but got: %v", err)
 		})
 	}
+}
+
+func TestRenameUserInGroups(t *testing.T) {
+	t.Parallel()
+
+	const input = "# Local groups\nadmins:x:111:old,alex,new,old-helper\noperators:x:222:old\nuntouched:x:333:new,old-helper\n"
+	const renamed = "# Local groups\nadmins:x:111:new,alex,old-helper\noperators:x:222:new\nuntouched:x:333:new,old-helper\n"
+	const duplicateGroups = "admins:x:111:old\nadmins:x:222:old\n"
+	for name, tc := range map[string]struct {
+		input        string
+		oldName      string
+		newName      string
+		want         string
+		wantErr      string
+		failWrite    bool
+		backupExists bool
+	}{
+		"renames exact members in all groups and removes duplicate destination": {
+			input: input, oldName: "old", newName: "new", want: renamed, backupExists: true,
+		},
+		"no membership leaves the file untouched": {
+			input: input, oldName: "absent", newName: "new", want: input,
+		},
+		"invalid name does not change the file": {
+			input: input, oldName: "old", newName: "no,commas", want: input, wantErr: "cannot contain users with ','",
+		},
+		"invalid group file is not rewritten": {
+			input: duplicateGroups, oldName: "old", newName: "new", want: duplicateGroups, wantErr: "changed groups are not valid",
+		},
+		"failed write leaves the file and cache intact": {
+			input: input, oldName: "old", newName: "new", want: input, wantErr: "error writing", failWrite: true, backupExists: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			groupPath := filepath.Join(t.TempDir(), "group")
+			require.NoError(t, os.WriteFile(groupPath, []byte(tc.input), 0600))
+			if tc.failWrite {
+				require.NoError(t, os.Mkdir(groupPath+"+", 0700))
+			}
+			entries, unlock, err := localentries.WithUserDBLock(
+				localentries.WithGroupInputPath(groupPath),
+				localentries.WithGroupOutputPath(groupPath),
+				localentries.WithGshadowPath(""),
+				localentries.WithMockUserDBLocking(),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, unlock()) })
+
+			cached, err := entries.GetLocalGroupEntries()
+			require.NoError(t, err)
+			before := types.DeepCopyGroupEntries(cached)
+
+			err = entries.RenameUserInGroups(tc.oldName, "", tc.newName)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				got, err := entries.GetLocalGroupEntries()
+				require.NoError(t, err)
+				require.Equal(t, before, got, "a failed write must not change the cache")
+			}
+			require.Equal(t, before, cached, "the rename must not mutate entries previously given to callers")
+
+			written, err := os.ReadFile(groupPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(written))
+			if tc.backupExists {
+				backup, err := os.ReadFile(groupPath + "-")
+				require.NoError(t, err)
+				require.Equal(t, tc.input, string(backup))
+			} else {
+				require.NoFileExists(t, groupPath+"-")
+			}
+		})
+	}
+}
+
+func TestRenameUserInGroupsUpdatesGshadow(t *testing.T) {
+	t.Parallel()
+
+	const groupInput = "admins:x:111:old,alex,old@example.com\noperators:x:222:old@example.com\n"
+	const groupRenamed = "admins:x:111:new,alex\noperators:x:222:new\n"
+	const gshadowInput = "admins:!:old@example.com,new,boss:old,alex,new,old-helper,old@example.com\noperators:!::old@example.com\nuntouched:!:boss:new\n"
+	const gshadowRenamed = "admins:!:new,boss:new,alex,old-helper\noperators:!::new\nuntouched:!:boss:new\n"
+
+	t.Run("renames admins and members and preserves mode", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		groupPath := filepath.Join(dir, "group")
+		gshadowPath := filepath.Join(dir, "gshadow")
+		require.NoError(t, os.WriteFile(groupPath, []byte(groupInput), 0600))
+		require.NoError(t, os.WriteFile(gshadowPath, []byte(gshadowInput), 0600))
+		//nolint:gosec // G302 /etc/gshadow uses mode 0640 (root:shadow); verify mode preservation.
+		require.NoError(t, os.Chmod(gshadowPath, 0640))
+
+		entries, unlock, err := localentries.WithUserDBLock(
+			localentries.WithGroupPath(groupPath),
+			localentries.WithGshadowPath(gshadowPath),
+			localentries.WithMockUserDBLocking(),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, unlock()) })
+
+		require.NoError(t, entries.RenameUserInGroups("old", "old@example.com", "new"))
+
+		gotGroup, err := os.ReadFile(groupPath)
+		require.NoError(t, err)
+		require.Equal(t, groupRenamed, string(gotGroup))
+
+		gotGshadow, err := os.ReadFile(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, gshadowRenamed, string(gotGshadow))
+
+		groupInfo, err := os.Stat(groupPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0600), groupInfo.Mode().Perm())
+
+		info, err := os.Stat(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0640), info.Mode().Perm())
+	})
+
+	t.Run("rolls back group file if gshadow write fails", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		groupPath := filepath.Join(dir, "group")
+		gshadowPath := filepath.Join(dir, "gshadow")
+		require.NoError(t, os.WriteFile(groupPath, []byte(groupInput), 0600))
+		require.NoError(t, os.WriteFile(gshadowPath, []byte(gshadowInput), 0600))
+		require.NoError(t, os.Mkdir(gshadowPath+"+", 0700))
+
+		entries, unlock, err := localentries.WithUserDBLock(
+			localentries.WithGroupPath(groupPath),
+			localentries.WithGshadowPath(gshadowPath),
+			localentries.WithMockUserDBLocking(),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, unlock()) })
+
+		require.ErrorContains(t, entries.RenameUserInGroups("old", "old@example.com", "new"), "error writing")
+
+		gotGroup, err := os.ReadFile(groupPath)
+		require.NoError(t, err)
+		require.Equal(t, groupInput, string(gotGroup), "group file must be rolled back on gshadow failure")
+
+		gotGshadow, err := os.ReadFile(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, gshadowInput, string(gotGshadow))
+	})
+
+	t.Run("renames gshadow-only admin entry when group file has no membership", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		groupPath := filepath.Join(dir, "group")
+		gshadowPath := filepath.Join(dir, "gshadow")
+		require.NoError(t, os.WriteFile(groupPath, []byte("admins:x:111:alex\n"), 0600))
+		require.NoError(t, os.WriteFile(gshadowPath, []byte("admins:!:old:alex\n"), 0600))
+
+		entries, unlock, err := localentries.WithUserDBLock(
+			localentries.WithGroupPath(groupPath),
+			localentries.WithGshadowPath(gshadowPath),
+			localentries.WithMockUserDBLocking(),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, unlock()) })
+
+		require.NoError(t, entries.RenameUserInGroups("old", "old@example.com", "new"))
+
+		gotGshadow, err := os.ReadFile(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, "admins:!:new:alex\n", string(gotGshadow))
+	})
+}
+
+func TestRenameUserInGroupsRestoresAfterReplaceFailure(t *testing.T) {
+	t.Parallel()
+
+	const groupInput = "admins:x:111:old,alex,old@example.com\noperators:x:222:old@example.com\n"
+	const groupRenamed = "admins:x:111:new,alex\noperators:x:222:new\n"
+	const gshadowInput = "admins:!:old@example.com,new,boss:old,alex,new,old-helper,old@example.com\noperators:!::old@example.com\nuntouched:!:boss:new\n"
+
+	setup := func(t *testing.T, hook func(string) error) (entries *localentries.UserDBLocked, groupPath, gshadowPath string, before []types.GroupEntry) {
+		t.Helper()
+		dir := t.TempDir()
+		groupPath = filepath.Join(dir, "group")
+		gshadowPath = filepath.Join(dir, "gshadow")
+		require.NoError(t, os.WriteFile(groupPath, []byte(groupInput), 0600))
+		require.NoError(t, os.WriteFile(gshadowPath, []byte(gshadowInput), 0600))
+		//nolint:gosec // G302 /etc/gshadow uses mode 0640 (root:shadow).
+		require.NoError(t, os.Chmod(gshadowPath, 0640))
+
+		var unlock func() error
+		var err error
+		entries, unlock, err = localentries.WithUserDBLock(
+			localentries.WithGroupPath(groupPath),
+			localentries.WithGshadowPath(gshadowPath),
+			localentries.WithAfterFileReplaceHookForTests(hook),
+			localentries.WithMockUserDBLocking(),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, unlock()) })
+		cached, err := entries.GetLocalGroupEntries()
+		require.NoError(t, err)
+		return entries, groupPath, gshadowPath, types.DeepCopyGroupEntries(cached)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		target func(groupPath, gshadowPath string) string
+	}{
+		{"restores both files after group replacement failure", func(groupPath, _ string) string { return groupPath }},
+		{"restores both files after gshadow replacement failure", func(_, gshadowPath string) string { return gshadowPath }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var groupPath, gshadowPath string
+			failed := false
+			entries, gp, gpShadow, before := setup(t, func(path string) error {
+				if !failed && path == tc.target(groupPath, gshadowPath) {
+					failed = true
+					return errors.New("injected replacement failure")
+				}
+				return nil
+			})
+			groupPath, gshadowPath = gp, gpShadow
+
+			err := entries.RenameUserInGroups("old", "old@example.com", "new")
+			require.ErrorContains(t, err, "injected replacement failure")
+			gotGroup, err := os.ReadFile(groupPath)
+			require.NoError(t, err)
+			require.Equal(t, groupInput, string(gotGroup))
+			gotGshadow, err := os.ReadFile(gshadowPath)
+			require.NoError(t, err)
+			require.Equal(t, gshadowInput, string(gotGshadow))
+			after, err := entries.GetLocalGroupEntries()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+
+	t.Run("reports both errors and invalidates cache when restore fails", func(t *testing.T) {
+		t.Parallel()
+		var groupPath string
+		failed := false
+		entries, gp, gshadowPath, before := setup(t, func(path string) error {
+			if !failed && path == groupPath {
+				failed = true
+				if err := os.Mkdir(groupPath+"+", 0700); err != nil {
+					return err
+				}
+				return errors.New("injected replacement failure")
+			}
+			return nil
+		})
+		groupPath = gp
+
+		err := entries.RenameUserInGroups("old", "old@example.com", "new")
+		require.ErrorContains(t, err, "injected replacement failure")
+		require.ErrorContains(t, err, "could not restore")
+		gotGroup, err := os.ReadFile(groupPath)
+		require.NoError(t, err)
+		require.Equal(t, groupRenamed, string(gotGroup))
+		gotGshadow, err := os.ReadFile(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, gshadowInput, string(gotGshadow))
+		after, err := entries.GetLocalGroupEntries()
+		require.NoError(t, err)
+		require.NotEqual(t, before, after, "cache must reload the file instead of keeping stale entries")
+		require.True(t, slices.Contains(after[0].Users, "new"))
+	})
+
+	t.Run("reports both errors and invalidates cache when cross-file restore fails", func(t *testing.T) {
+		t.Parallel()
+		var groupPath, gshadowPath string
+		failed := false
+		entries, gp, gpShadow, before := setup(t, func(path string) error {
+			if !failed && path == gshadowPath {
+				failed = true
+				if err := os.Mkdir(groupPath+"+", 0700); err != nil {
+					return err
+				}
+				return errors.New("injected replacement failure")
+			}
+			return nil
+		})
+		groupPath, gshadowPath = gp, gpShadow
+
+		err := entries.RenameUserInGroups("old", "old@example.com", "new")
+		require.ErrorContains(t, err, "injected replacement failure")
+		require.ErrorContains(t, err, "could not restore")
+		gotGroup, err := os.ReadFile(groupPath)
+		require.NoError(t, err)
+		require.Equal(t, groupRenamed, string(gotGroup))
+		gotGshadow, err := os.ReadFile(gshadowPath)
+		require.NoError(t, err)
+		require.Equal(t, gshadowInput, string(gotGshadow))
+		after, err := entries.GetLocalGroupEntries()
+		require.NoError(t, err)
+		require.NotEqual(t, before, after, "cache must reload the file instead of keeping stale entries")
+		require.True(t, slices.Contains(after[0].Users, "new"))
+	})
 }
 
 func TestMain(m *testing.M) {
