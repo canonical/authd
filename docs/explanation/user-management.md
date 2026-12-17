@@ -55,6 +55,11 @@ provider changes. It stores the current provider username as a login alias.
 Once authd learns the alias, NSS resolves both names to the same Unix account.
 Users can log in with either their stable Unix username or their provider alias.
 
+For example, with [short Unix names](ref::config-short-usernames) enabled,
+`alice@example.com` signs in once to create the Unix account `alice`.
+After that, `getent passwd alice` and `getent passwd alice@example.com` return
+the same account.
+
 ```{note}
 For SSH login through authd on Ubuntu 24.04, use the Unix username. On Ubuntu
 26.04, login with an alias that differs from the Unix username requires OpenSSH
