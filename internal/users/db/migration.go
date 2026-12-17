@@ -178,6 +178,30 @@ var schemaMigrations = []schemaMigration{
 			return nil
 		},
 	},
+	{
+		description: "Add local name override flag to users table",
+		migrate: func(m *Manager) (err error) {
+			tx, err := m.db.Begin()
+			if err != nil {
+				return fmt.Errorf("failed to start transaction: %w", err)
+			}
+			defer func() {
+				err = commitOrRollBackTransaction(err, tx)
+			}()
+
+			var exists bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = 'name_is_local_override')`).Scan(&exists); err != nil {
+				return fmt.Errorf("failed to check for local name override column: %w", err)
+			}
+			if exists {
+				return nil
+			}
+			if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN name_is_local_override BOOLEAN NOT NULL DEFAULT FALSE`); err != nil {
+				return fmt.Errorf("failed to add local name override column: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 func (m *Manager) maybeApplyMigrations() error {

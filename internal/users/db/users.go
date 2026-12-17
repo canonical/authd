@@ -9,8 +9,8 @@ import (
 	"github.com/canonical/authd/log"
 )
 
-const userColumns = "name, uid, gid, gecos, dir, shell, broker_id, locked, provider_id, provider_username"
-const allUserColumnsWithPlaceholders = "name = ?, uid = ?, gid = ?, gecos = ?, dir = ?, shell = ?, broker_id = ?, locked = ?, provider_id = ?, provider_username = ?"
+const userColumns = "name, uid, gid, gecos, dir, shell, broker_id, locked, provider_id, provider_username, name_is_local_override"
+const userColumnsWithPlaceholders = "name = ?, uid = ?, gid = ?, gecos = ?, dir = ?, shell = ?, broker_id = ?, locked = ?, provider_id = ?, provider_username = ?, name_is_local_override = ?"
 
 // UserRow represents a user row in the database.
 type UserRow struct {
@@ -36,10 +36,14 @@ type UserRow struct {
 	// It can differ from Name, which is the Unix username, and must be unique
 	// across users.
 	ProviderUsername string `yaml:"provider_username"`
+
+	// NameIsLocalOverride reports that an administrator chose the Unix username.
+	NameIsLocalOverride bool `yaml:"name_is_local_override,omitempty"`
 }
 
 func (u *UserRow) scan(row interface{ Scan(...any) error }) error {
-	return row.Scan(&u.Name, &u.UID, &u.GID, &u.Gecos, &u.Dir, &u.Shell, &u.BrokerID, &u.Locked, &u.ProviderID, &u.ProviderUsername)
+	return row.Scan(&u.Name, &u.UID, &u.GID, &u.Gecos, &u.Dir, &u.Shell,
+		&u.BrokerID, &u.Locked, &u.ProviderID, &u.ProviderUsername, &u.NameIsLocalOverride)
 }
 
 // NewUserRow creates a new UserRow.
@@ -99,15 +103,25 @@ func userByName(db queryable, name string) (UserRow, error) {
 	return u, nil
 }
 
-// UserByLoginName returns a user whose Unix name or provider username matches name.
-// An exact Unix-name match takes precedence over provider-username matches.
+// UserByLoginName looks up an exact Unix name first, then a provider username.
+// If the administrator has set a Unix name, only the Unix name can be used.
 func (m *Manager) UserByLoginName(name string) (UserRow, error) {
-	user, err := userByName(m.db, name)
-	if err == nil {
-		return user, nil
-	}
-	if !errors.Is(err, NoDataFoundError{}) {
+	u, err := m.UserByNameOrProviderUsername(name)
+	if err != nil {
 		return UserRow{}, err
+	}
+	if u.NameIsLocalOverride && u.Name != name {
+		return UserRow{}, NewUserNotFoundError(name)
+	}
+	return u, nil
+}
+
+// UserByNameOrProviderUsername looks up an exact Unix name first, then a
+// provider username, even if the user has a local name override.
+func (m *Manager) UserByNameOrProviderUsername(name string) (UserRow, error) {
+	user, err := userByName(m.db, name)
+	if !errors.Is(err, NoDataFoundError{}) {
+		return user, err
 	}
 
 	return m.UserByProviderUsername(name)
@@ -205,7 +219,7 @@ func allUsers(db queryable) ([]UserRow, error) {
 
 // insertOrUpdateUserByID inserts or, if a user with the same name or UID already exists, updates the user in the database.
 func insertOrUpdateUserByID(db queryable, u UserRow) error {
-	if u.ProviderUsername == "" {
+	if u.ProviderUsername == "" && !u.NameIsLocalOverride {
 		conflict, err := userLoginNameConflict(db, u.Name, u.UID)
 		if err != nil {
 			return err
@@ -251,8 +265,9 @@ func userExists(db queryable, u UserRow) (bool, error) {
 // insertUser inserts a new user into the database.
 func insertUser(db queryable, u UserRow) error {
 	log.Debugf(context.Background(), "Inserting user %v", u.Name)
-	query := fmt.Sprintf(`INSERT INTO users (%s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userColumns)
-	_, err := db.Exec(query, u.Name, u.UID, u.GID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.Locked, u.ProviderID, u.ProviderUsername)
+	query := fmt.Sprintf(`INSERT INTO users (%s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, userColumns)
+	_, err := db.Exec(query, u.Name, u.UID, u.GID, u.Gecos, u.Dir, u.Shell,
+		u.BrokerID, u.Locked, u.ProviderID, u.ProviderUsername, u.NameIsLocalOverride)
 	if err != nil {
 		return fmt.Errorf("insert user error: %w", err)
 	}
@@ -262,8 +277,9 @@ func insertUser(db queryable, u UserRow) error {
 // updateUserByID updates the user with the same UID in the database.
 func updateUserByID(db queryable, u UserRow) error {
 	log.Debugf(context.Background(), "Updating user %v", u.Name)
-	query := fmt.Sprintf(`UPDATE users SET %s WHERE uid = ?`, allUserColumnsWithPlaceholders)
-	_, err := db.Exec(query, u.Name, u.UID, u.GID, u.Gecos, u.Dir, u.Shell, u.BrokerID, u.Locked, u.ProviderID, u.ProviderUsername, u.UID)
+	query := fmt.Sprintf(`UPDATE users SET %s WHERE uid = ?`, userColumnsWithPlaceholders)
+	_, err := db.Exec(query, u.Name, u.UID, u.GID, u.Gecos, u.Dir, u.Shell,
+		u.BrokerID, u.Locked, u.ProviderID, u.ProviderUsername, u.NameIsLocalOverride, u.UID)
 	if err != nil {
 		return fmt.Errorf("update user error: %w", err)
 	}
@@ -340,7 +356,7 @@ func (m *Manager) UserWithGroups(name string) (u UserRow, groups []GroupRow, loc
 	}
 
 	groups, err = userGroups(tx, u.UID)
-	if err != nil {
+	if err != nil && !errors.Is(err, NoDataFoundError{}) {
 		return UserRow{}, nil, nil, fmt.Errorf("failed to get groups: %w", err)
 	}
 

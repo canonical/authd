@@ -13,6 +13,11 @@ type GroupRow struct {
 	UGID string
 }
 
+// IsPrivateGroupForUser reports whether group is the user's private primary group.
+func IsPrivateGroupForUser(group GroupRow, user UserRow) bool {
+	return group.GID == user.GID && group.Name == user.Name && group.UGID == user.Name
+}
+
 // GroupWithMembers is a GroupRow with a list of users that are members of the group.
 type GroupWithMembers struct {
 	GroupRow `yaml:",inline"`
@@ -89,7 +94,7 @@ func groupByName(db queryable, name string) (GroupRow, error) {
 	return scanNamedGroup(db.QueryRow(`SELECT name, gid, ugid FROM groups WHERE name = ?`, name), name)
 }
 
-// GroupByLoginName returns a group matching its exact name or the provider username of its owner.
+// GroupByLoginName returns a group matching its exact name or the visible provider alias of its owner.
 func (m *Manager) GroupByLoginName(name string) (GroupRow, error) {
 	return groupByLoginName(m.db, name)
 }
@@ -100,11 +105,12 @@ func groupByLoginName(db queryable, name string) (GroupRow, error) {
 		return group, err
 	}
 
-	// Only the owner's own private group is an alias, not an unrelated
-	// primary group. Honor the same exact-name precedence as user lookups.
+	// Match the private group as in IsPrivateGroupForUser, and honor the
+	// same visibility rules as UserByLoginName.
 	query := `SELECT g.name, g.gid, g.ugid FROM groups g
-		JOIN users u ON u.name = g.name AND u.gid = g.gid AND u.name = CAST(g.ugid AS TEXT)
+		JOIN users u ON u.gid = g.gid AND u.name = g.name AND u.name = CAST(g.ugid AS TEXT)
 		WHERE u.provider_username = ?1 AND u.provider_username != ''
+		AND NOT u.name_is_local_override
 		AND NOT EXISTS (SELECT 1 FROM users WHERE name = ?1)`
 
 	return scanNamedGroup(db.QueryRow(query, name), name)

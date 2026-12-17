@@ -63,6 +63,11 @@ func Z_ForTests_DumpNormalizedYAML(c *Manager) (string, error) {
 		return userGroups[i].UID < userGroups[j].UID
 	})
 
+	userLocalGroups, err := allUserLocalGroups(c.db)
+	if err != nil {
+		return "", err
+	}
+
 	// Get the schema version
 	schemaVersion, err := getSchemaVersion(c.db)
 	if err != nil {
@@ -70,15 +75,17 @@ func Z_ForTests_DumpNormalizedYAML(c *Manager) (string, error) {
 	}
 
 	content := struct {
-		Users         []UserRow        `yaml:"users"`
-		Groups        []GroupRow       `yaml:"groups"`
-		UsersToGroups []userToGroupRow `yaml:"users_to_groups"`
-		SchemaVersion int              `yaml:"schema_version"`
+		Users              []UserRow             `yaml:"users"`
+		Groups             []GroupRow            `yaml:"groups"`
+		UsersToGroups      []userToGroupRow      `yaml:"users_to_groups"`
+		UsersToLocalGroups []userToLocalGroupRow `yaml:"users_to_local_groups,omitempty"`
+		SchemaVersion      int                   `yaml:"schema_version"`
 	}{
-		Users:         users,
-		Groups:        groups,
-		UsersToGroups: userGroups,
-		SchemaVersion: schemaVersion,
+		Users:              users,
+		Groups:             groups,
+		UsersToGroups:      userGroups,
+		UsersToLocalGroups: userLocalGroups,
+		SchemaVersion:      schemaVersion,
 	}
 
 	// Marshal the content into a YAML string.
@@ -88,6 +95,32 @@ func Z_ForTests_DumpNormalizedYAML(c *Manager) (string, error) {
 	}
 
 	return string(yamlData), nil
+}
+
+type userToLocalGroupRow struct {
+	UID       uint32 `yaml:"uid"`
+	GroupName string `yaml:"group_name"`
+}
+
+func allUserLocalGroups(db queryable) ([]userToLocalGroupRow, error) {
+	rows, err := db.Query(`SELECT uid, group_name FROM users_to_local_groups ORDER BY uid, group_name`)
+	if err != nil {
+		return nil, fmt.Errorf("query error: %w", err)
+	}
+	defer closeRows(rows)
+
+	var groups []userToLocalGroupRow
+	for rows.Next() {
+		var g userToLocalGroupRow
+		if err := rows.Scan(&g.UID, &g.GroupName); err != nil {
+			return nil, fmt.Errorf("scan error: %w", err)
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows iteration error: %w", err)
+	}
+	return groups, nil
 }
 
 // Z_ForTests_CreateDBFromYAML creates the database inside destDir and loads the src file content into it.
@@ -151,7 +184,7 @@ func createDBFromYAMLReader(r io.Reader, destDir string) (err error) {
 		}
 	}
 
-	tablesInOrder := []string{"users", "groups", "users_to_groups", "schema_version"}
+	tablesInOrder := []string{"users", "groups", "users_to_groups", "users_to_local_groups", "schema_version"}
 
 	// Insert data
 	for _, table := range tablesInOrder {

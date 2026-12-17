@@ -18,4 +18,4 @@ groups:
 users_to_groups:
     - uid: 1111
       gid: 1111
-schema_version: 4
+schema_version: 5
