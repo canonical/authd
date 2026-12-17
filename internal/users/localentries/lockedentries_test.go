@@ -3,6 +3,7 @@ package localentries_test
 import (
 	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -51,6 +52,36 @@ func TestEntriesWithLockInvalidActions(t *testing.T) {
 			require.NoError(t, err, "Unlock should not fail to lock the users group")
 		}()
 	}
+}
+
+func TestGetLocalUserEntriesInvalidatedOnUnlock(t *testing.T) {
+	t.Parallel()
+
+	passwdPath := filepath.Join(t.TempDir(), "passwd")
+	require.NoError(t, os.WriteFile(passwdPath, []byte("alice:x:1001:1001::/home/alice:/bin/bash\n"), 0600))
+	shared := &localentries.UserDBLocked{}
+	opts := []localentries.Option{
+		localentries.WithPasswdInputPath(passwdPath),
+		localentries.WithMockUserDBLocking(),
+		localentries.WithUserDBLockedInstance(shared),
+	}
+
+	entries, unlock, err := localentries.WithUserDBLock(opts...)
+	require.NoError(t, err)
+	got, err := entries.GetLocalUserEntries()
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "alice", got[0].Name)
+	require.NoError(t, unlock())
+
+	require.NoError(t, os.WriteFile(passwdPath, nil, 0600))
+	entries, unlock, err = localentries.WithUserDBLock(opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unlock()) })
+
+	got, err = entries.GetLocalUserEntries()
+	require.NoError(t, err)
+	require.Empty(t, got, "unlock must clear cached localUserEntries so deleted local users stop blocking re-reads")
 }
 
 //nolint:tparallel // This can't be parallel, but subtests can.

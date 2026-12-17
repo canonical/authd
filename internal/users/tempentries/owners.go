@@ -93,6 +93,14 @@ func (r *PreAuthUserRecords) HoldUser(name string) (uid uint32, release func(), 
 	return uid, release, func() error { return r.MarkCompleted(uid) }, nil
 }
 
+// ReservationUID returns the UID reserved for loginName by a live pre-auth owner.
+func (r *PreAuthUserRecords) ReservationUID(loginName string) (uint32, bool) {
+	r.rwMu.RLock()
+	defer r.rwMu.RUnlock()
+	uid, ok := r.uidByLogin[loginName]
+	return uid, ok
+}
+
 // ReservedUsers returns the login name for each reserved UID.
 func (r *PreAuthUserRecords) ReservedUsers() map[uint32]string {
 	r.rwMu.RLock()

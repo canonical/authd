@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"os/user"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,10 +30,11 @@ import (
 
 // Config is the configuration for the user manager.
 type Config struct {
-	UIDMin uint32 `mapstructure:"uid_min" yaml:"uid_min"`
-	UIDMax uint32 `mapstructure:"uid_max" yaml:"uid_max"`
-	GIDMin uint32 `mapstructure:"gid_min" yaml:"gid_min"`
-	GIDMax uint32 `mapstructure:"gid_max" yaml:"gid_max"`
+	UIDMin            uint32 `mapstructure:"uid_min" yaml:"uid_min"`
+	UIDMax            uint32 `mapstructure:"uid_max" yaml:"uid_max"`
+	GIDMin            uint32 `mapstructure:"gid_min" yaml:"gid_min"`
+	GIDMax            uint32 `mapstructure:"gid_max" yaml:"gid_max"`
+	UseShortUsernames bool   `mapstructure:"use_short_usernames" yaml:"use_short_usernames"`
 }
 
 // DefaultConfig is the default configuration for the user manager.
@@ -172,6 +175,11 @@ func NewManager(config Config, dbDir string, args ...Option) (m *Manager, err er
 	return m, nil
 }
 
+// ShortUsernameAllowed reports whether new accounts can use short Unix names.
+func (m *Manager) ShortUsernameAllowed() bool {
+	return m.config.UseShortUsernames
+}
+
 // Stop closes the underlying db.
 func (m *Manager) Stop() error {
 	return errors.Join(m.preAuthRecords.Close(), m.db.Close())
@@ -288,12 +296,20 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 				u.ProviderUsername = oldUserInfo.ProviderUsername
 			}
 		}
-		// Keep stored bindings if the request omits them.
+		// Keep stored bindings, home directory, and shell (matching
+		// db.UpdateUserEntry) so repeat logins for shortened or customized
+		// accounts do not trigger unnecessary writes or stale path checks.
 		if u.BrokerID == "" {
 			u.BrokerID = row.BrokerID
 		}
 		if u.ProviderID == "" {
 			u.ProviderID = row.ProviderID
+		}
+		if oldUserInfo.Dir != "" {
+			u.Dir = oldUserInfo.Dir
+		}
+		if oldUserInfo.Shell != "" {
+			u.Shell = oldUserInfo.Shell
 		}
 		pendingDiffs = diffNormalizedUserInfo(*u, *oldUserInfo)
 		if u.BrokerID != row.BrokerID || u.ProviderID != row.ProviderID {
@@ -341,6 +357,14 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, unlockEntries()) }()
+
+	// Pick a short name only after selecting the identity, and only for a new
+	// account. A collision must not redirect the login to the name's owner.
+	if oldUserInfo == nil {
+		if err := m.maybeShortenUsername(lockedEntries, u); err != nil {
+			return err
+		}
+	}
 
 	// Keep the UID and private-group GID reserved through group allocation.
 	var savedUser db.UserRow
@@ -562,6 +586,172 @@ func (m *Manager) updateUser(u *types.UserInfo, rejectLocked bool) (err error) {
 	return nil
 }
 
+// maxShortUsernameLength matches Linux NAME_MAX (255 bytes) so shortened names
+// remain valid single path components for /home/<name>.
+const maxShortUsernameLength = 255
+
+var shortUsernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_.-]*\$?$`)
+
+// maybeShortenUsername is called for new accounts with both account locks held.
+func (m *Manager) maybeShortenUsername(lockedEntries *localentries.UserDBLocked, u *types.UserInfo) error {
+	if !m.ShortUsernameAllowed() || u.Name != u.ProviderUsername {
+		return nil
+	}
+	shortName, domain, _ := strings.Cut(u.Name, "@")
+	if domain == "" || len(shortName) > maxShortUsernameLength || !shortUsernamePattern.MatchString(shortName) {
+		return nil
+	}
+
+	shortDir := ""
+	parent, base := filepath.Split(strings.TrimRight(u.Dir, string(os.PathSeparator)))
+	if strings.EqualFold(base, u.Name) {
+		shortDir = parent + shortName
+	}
+
+	available, err := m.shortUsernameAvailable(lockedEntries, shortName, shortDir, u.Groups[1:])
+	if err != nil || !available {
+		return err
+	}
+
+	if shortDir != "" {
+		u.Dir = shortDir
+	}
+	u.Name = shortName
+	u.Groups[0] = types.GroupInfo{Name: shortName, UGID: shortName}
+	return nil
+}
+
+func (m *Manager) shortUsernameAvailable(lockedEntries *localentries.UserDBLocked, name, shortDir string, groups []types.GroupInfo) (bool, error) {
+	if slices.ContainsFunc(groups, func(g types.GroupInfo) bool { return g.Name == name || g.UGID == name }) {
+		return false, nil
+	}
+	if _, err := m.db.UserByLoginName(name); !errors.Is(err, db.NoDataFoundError{}) {
+		return false, err
+	}
+	if _, err := m.findGroup(types.GroupInfo{Name: name, UGID: name}); !errors.Is(err, db.NoDataFoundError{}) {
+		return false, err
+	}
+	// A live pre-auth record for the short name belongs to a different login.
+	if _, reserved := m.preAuthRecords.ReservationUID(name); reserved {
+		return false, nil
+	}
+
+	// Check local files even when NSS does not return their entries.
+	users, err := lockedEntries.GetLocalUserEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if slices.ContainsFunc(users, func(u types.UserEntry) bool { return u.Name == name }) {
+		return false, nil
+	}
+	if shortDir != "" {
+		// Even a dangling symlink occupies the proposed home.
+		if _, err := os.Lstat(shortDir); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		dbUsers, err := m.db.AllUsers()
+		if err != nil {
+			return false, err
+		}
+		nssUsers, err := lockedEntries.GetUserEntries()
+		if err != nil {
+			return false, err
+		}
+		target := resolvePathForComparison(shortDir)
+		overlapsHome := func(dir string) bool {
+			return dir != "" && pathsOverlap(target, resolvePathForComparison(dir))
+		}
+		if slices.ContainsFunc(users, func(u types.UserEntry) bool { return overlapsHome(u.Dir) }) ||
+			slices.ContainsFunc(nssUsers, func(u types.UserEntry) bool { return overlapsHome(u.Dir) }) ||
+			slices.ContainsFunc(dbUsers, func(u db.UserRow) bool { return overlapsHome(u.Dir) }) {
+			return false, nil
+		}
+	}
+	localGroups, err := lockedEntries.GetLocalGroupEntries()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if slices.ContainsFunc(localGroups, func(g types.GroupEntry) bool { return g.Name == name }) {
+		return false, nil
+	}
+
+	unique, err := lockedEntries.IsUniqueUserName(name)
+	if err != nil || !unique {
+		return false, err
+	}
+	return lockedEntries.IsUniqueGroupName(name)
+}
+
+// pathsOverlap reports whether a and b are the same path or one is an ancestor
+// of the other. The filesystem root is never treated as a user's home.
+func pathsOverlap(a, b string) bool {
+	if a == string(os.PathSeparator) || b == string(os.PathSeparator) {
+		return false
+	}
+	return pathIsSameOrDescendant(a, b) || pathIsSameOrDescendant(b, a)
+}
+
+func pathIsSameOrDescendant(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+// resolvePathForComparison resolves symlinks (including dangling targets and
+// symlinks before "..") without losing the suffix of an uncreated path.
+func resolvePathForComparison(path string) string {
+	const maxSymlinks = 40
+	pending := strings.Split(path, string(os.PathSeparator))
+	resolved := ""
+	if filepath.IsAbs(path) {
+		resolved = string(os.PathSeparator)
+	}
+	symlinks := 0
+	for len(pending) > 0 {
+		part := pending[0]
+		pending = pending[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if resolved == "" || resolved == "." {
+				resolved = ".."
+			} else {
+				resolved = filepath.Dir(resolved)
+			}
+			continue
+		}
+		candidate := filepath.Join(resolved, part)
+		info, err := os.Lstat(candidate)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			resolved = candidate
+			continue
+		}
+		if symlinks >= maxSymlinks {
+			return filepath.Join(append([]string{candidate}, pending...)...)
+		}
+		symlinks++
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			resolved = candidate
+			continue
+		}
+		targetParts := strings.Split(target, string(os.PathSeparator))
+		if filepath.IsAbs(target) {
+			resolved = string(os.PathSeparator)
+		}
+		pending = append(targetParts, pending...)
+	}
+	if resolved == "" {
+		return "."
+	}
+	return resolved
+}
+
 func (m *Manager) getOldUserInfoFromDB(name string) (db.UserRow, *types.UserInfo, error) {
 	oldUser, oldGroups, oldLocalGroups, err := m.db.UserWithGroups(name)
 	if errors.Is(err, db.NoDataFoundError{}) {
@@ -719,6 +909,7 @@ type SetGroupIDResp struct {
 
 // SetGroupID updates the GID of the group with the given name to the specified GID.
 func (m *Manager) SetGroupID(name string, gid uint32) (resp *SetGroupIDResp, err error) {
+	name = strings.ToLower(name)
 	log.Debugf(context.TODO(), "Updating GID for group %q to %d", name, gid)
 	resp = &SetGroupIDResp{}
 
@@ -741,10 +932,11 @@ func (m *Manager) SetGroupID(name string, gid uint32) (resp *SetGroupIDResp, err
 	defer func() { err = errors.Join(err, userslocking.WriteUnlock()) }()
 
 	// Check if the group already has the given GID
-	oldGroup, err := m.db.GroupByName(name)
+	oldGroup, err := m.db.GroupByLoginName(name)
 	if err != nil {
 		return nil, err
 	}
+	name = oldGroup.Name
 	if oldGroup.GID == gid {
 		warning := fmt.Sprintf("Group '%s' already has GID %d.", name, gid)
 		log.Info(context.Background(), warning)
@@ -1128,20 +1320,21 @@ func (m *Manager) usersWithPrimaryGroup(gid uint32) ([]string, error) {
 
 // DeleteGroup removes the group with the given name from the database.
 func (m *Manager) DeleteGroup(groupname string) error {
+	groupname = strings.ToLower(groupname)
 	m.userManagementMu.Lock()
 	defer m.userManagementMu.Unlock()
 
-	groupRow, err := m.db.GroupByName(groupname)
+	groupRow, err := m.db.GroupByLoginName(groupname)
 	if err != nil {
 		return err
 	}
 
 	primaryUserNames, err := m.usersWithPrimaryGroup(groupRow.GID)
 	if err != nil {
-		return fmt.Errorf("failed to check for users with primary group %q: %w", groupname, err)
+		return fmt.Errorf("failed to check for users with primary group %q: %w", groupRow.Name, err)
 	}
 	if len(primaryUserNames) > 0 {
-		return GroupIsPrimaryError{GroupName: groupname, Users: primaryUserNames}
+		return GroupIsPrimaryError{GroupName: groupRow.Name, Users: primaryUserNames}
 	}
 
 	return m.db.DeleteGroup(groupRow.GID)
@@ -1366,9 +1559,9 @@ func (m *Manager) UsedUIDs() ([]uint32, error) {
 	return append(uids, reserved...), nil
 }
 
-// GroupByName returns the group information for the given group name.
+// GroupByName returns the group matching its exact name or its owner's provider username.
 func (m *Manager) GroupByName(groupname string) (types.GroupEntry, error) {
-	grp, err := m.db.GroupWithMembersByName(groupname)
+	grp, err := m.db.GroupWithMembersByName(strings.ToLower(groupname))
 	if err != nil {
 		return types.GroupEntry{}, err
 	}
@@ -1541,7 +1734,22 @@ func (m *Manager) RegisterUserPreAuthEntry(loginName string, entry types.UserEnt
 	return entry, nil
 }
 
+// ShortNameNeedsNewConnection reports that an SSH pre-check may still hold the original
+// full-name profile, even though the account has now been saved under a short name.
+func (m *Manager) ShortNameNeedsNewConnection(loginName, unixName string, uid uint32) bool {
+	loginName = strings.ToLower(loginName)
+	reservedUID, ok := m.preAuthRecords.ReservationUID(loginName)
+	return isShortVersionOfLoginName(loginName, unixName) && ok && reservedUID == uid
+}
+
+func isShortVersionOfLoginName(loginName, unixName string) bool {
+	short, _, hasDomain := strings.Cut(loginName, "@")
+	return hasDomain && short == unixName
+}
+
 func preAuthMatchesUser(loginName string, uid uint32, user db.UserRow) bool {
-	// Reservations use the same ID for the user and their primary group.
-	return uid == user.UID && uid == user.GID && (loginName == user.Name || loginName == user.ProviderUsername)
+	// sshd keeps the pre-auth profile, not just its IDs. Keep the record until
+	// the SSH owners exit if the Unix name and default home changed on creation.
+	return uid == user.UID && uid == user.GID && (loginName == user.Name ||
+		(loginName == user.ProviderUsername && !isShortVersionOfLoginName(loginName, user.Name)))
 }

@@ -86,9 +86,31 @@ func (m *Manager) GroupByName(name string) (GroupRow, error) {
 }
 
 func groupByName(db queryable, name string) (GroupRow, error) {
-	query := `SELECT name, gid, ugid FROM groups WHERE name = ?`
-	row := db.QueryRow(query, name)
+	return scanNamedGroup(db.QueryRow(`SELECT name, gid, ugid FROM groups WHERE name = ?`, name), name)
+}
 
+// GroupByLoginName returns a group matching its exact name or the provider username of its owner.
+func (m *Manager) GroupByLoginName(name string) (GroupRow, error) {
+	return groupByLoginName(m.db, name)
+}
+
+func groupByLoginName(db queryable, name string) (GroupRow, error) {
+	group, err := groupByName(db, name)
+	if !errors.Is(err, NoDataFoundError{}) {
+		return group, err
+	}
+
+	// Only the owner's own private group is an alias, not an unrelated
+	// primary group. Honor the same exact-name precedence as user lookups.
+	query := `SELECT g.name, g.gid, g.ugid FROM groups g
+		JOIN users u ON u.name = g.name AND u.gid = g.gid AND u.name = CAST(g.ugid AS TEXT)
+		WHERE u.provider_username = ?1 AND u.provider_username != ''
+		AND NOT EXISTS (SELECT 1 FROM users WHERE name = ?1)`
+
+	return scanNamedGroup(db.QueryRow(query, name), name)
+}
+
+func scanNamedGroup(row *sql.Row, name string) (GroupRow, error) {
 	var g GroupRow
 	err := row.Scan(&g.Name, &g.GID, &g.UGID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -101,7 +123,7 @@ func groupByName(db queryable, name string) (GroupRow, error) {
 	return g, nil
 }
 
-// GroupWithMembersByName returns the group with the given name with a list of users that are members of the group.
+// GroupWithMembersByName returns the group and its members by exact name or private-group alias.
 func (m *Manager) GroupWithMembersByName(name string) (_ GroupWithMembers, err error) {
 	// Start a transaction to receive the group row and its members in a single transaction
 	tx, err := m.db.Begin()
@@ -114,7 +136,7 @@ func (m *Manager) GroupWithMembersByName(name string) (_ GroupWithMembers, err e
 		err = commitOrRollBackTransaction(err, tx)
 	}()
 
-	group, err := groupByName(tx, name)
+	group, err := groupByLoginName(tx, name)
 	if err != nil {
 		return GroupWithMembers{}, err
 	}
