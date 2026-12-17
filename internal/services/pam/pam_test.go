@@ -408,6 +408,38 @@ func TestShortNameSSHEnrollmentRequiresNewConnection(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAuthenticationRequiresManuallySetUnixName(t *testing.T) {
+	const fullName = "pam-manual-name@example.com"
+	const oldName = "pam-manual-name"
+	const newName = "pam-manually-renamed"
+	m := newPamManagerWithUser(t, oldName, fullName, "providerid-"+fullName)
+	client := newPamClient(t, m, globalBrokerManager)
+	ctx := context.Background()
+
+	// An open broker session must not grant login under a name retired during the session.
+	sessionID := selectBrokerForTest(t, client, fullName)
+	require.NoError(t, userstestutils.DBManager(m).SetUserName(oldName, newName, true, true))
+	_, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	sessionID = selectBrokerForTest(t, client, fullName)
+	_, err = client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.ErrorContains(t, err, newName)
+	_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+
+	sessionID = selectBrokerForTest(t, client, newName)
+	response, err := client.IsAuthenticated(ctx, &authd.IARequest{SessionId: sessionID})
+	require.NoError(t, err)
+	require.Equal(t, auth.Granted, response.GetAccess())
+	require.Equal(t, newName, response.GetPamUser())
+	_, err = client.EndSession(ctx, &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err)
+}
+
 // The mock uses the same session ID for both ID-bearing and legacy accounts.
 func TestSelectBrokerPassesExistingUnixName(t *testing.T) {
 	const providerUsername = "ns_check_unix_name@example.com"

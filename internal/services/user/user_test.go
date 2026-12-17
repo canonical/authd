@@ -19,6 +19,7 @@ import (
 	"github.com/canonical/authd/internal/testutils/golden"
 	"github.com/canonical/authd/internal/users"
 	"github.com/canonical/authd/internal/users/db"
+	"github.com/canonical/authd/internal/users/localentries"
 	userslocking "github.com/canonical/authd/internal/users/locking"
 	userstestutils "github.com/canonical/authd/internal/users/testutils"
 	"github.com/canonical/authd/internal/users/types"
@@ -637,6 +638,50 @@ func TestDeleteUser(t *testing.T) {
 			golden.CheckOrUpdate(t, dbContent, golden.WithPath("database"))
 		})
 	}
+}
+
+func TestSetUserName(t *testing.T) {
+	userslocking.Z_ForTests_OverrideLockingWithCleanup(t)
+	groupPath := filepath.Join(t.TempDir(), "group")
+	require.NoError(t, os.WriteFile(groupPath, nil, 0600))
+	localentries.Z_ForTests_SetGroupPath(groupPath, groupPath)
+	t.Cleanup(localentries.Z_ForTests_RestoreDefaultOptions)
+
+	client, manager := newUserServiceClient(t, "")
+	database := userstestutils.DBManager(manager)
+	row, groups, localGroups, err := database.UserWithGroups("user1@example.com")
+	require.NoError(t, err)
+	row.BrokerID = "broker-id"
+	row.ProviderID = "provider-id"
+	row.ProviderUsername = "provider-name@example.com"
+	require.NoError(t, database.UpdateUserEntry(row, groups, localGroups))
+
+	ctx := context.Background()
+	resp, err := client.SetUserName(ctx, &authd.SetUserNameRequest{
+		OldName: strings.ToUpper(row.ProviderUsername),
+		NewName: "USER1-RENAMED",
+	})
+	require.NoError(t, err)
+	require.Equal(t, row.Name, resp.GetOldName())
+	require.Equal(t, "user1-renamed", resp.GetNewName())
+
+	_, err = client.GetUserByName(ctx, &authd.GetUserByNameRequest{Name: row.ProviderUsername})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	entry, err := client.GetUserByName(ctx, &authd.GetUserByNameRequest{Name: resp.GetNewName()})
+	require.NoError(t, err)
+	require.Equal(t, row.UID, entry.GetUid())
+}
+
+func TestSetUserNameRequiresRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged caller")
+	}
+	client, _ := newUserServiceClient(t, "", true)
+	_, err := client.SetUserName(context.Background(), &authd.SetUserNameRequest{
+		OldName: "user1@example.com",
+		NewName: "user1-renamed",
+	})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 func TestUserMutationsByProviderUsername(t *testing.T) {

@@ -598,8 +598,11 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 	}
 
 	// Update database and local groups on granted auth.
-	updatedInfo, err := s.userManager.UpdateAuthenticatedUser(uInfo)
+	updatedInfo, err := s.userManager.UpdateAuthenticatedUser(uInfo, loginName)
 	if err != nil {
+		if errors.Is(err, users.ErrLocalNameRequired) {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
 		if errors.Is(err, users.ErrUserLocked) {
 			log.Noticef(ctx, "Authentication failure: user %q is locked", uInfo.Name)
 			return nil, status.Error(codes.PermissionDenied, fmt.Sprintf("user %s is locked", uInfo.Name))
