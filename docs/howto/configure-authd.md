@@ -680,8 +680,11 @@ enable PAM keyboard-interactive login nor enforce SSH key restrictions for
 them.
 
 Changing this setting does not rename existing accounts or move their home
-directories. To keep short names working, do not downgrade past support for
-[provider login aliases](explanation::user-management).
+directories. To rename an existing account, use
+[`authctl user set-name`](../reference/cli/authctl_user_set-name.md) (note that
+manually renamed accounts accept only the new Unix name, unlike newly created
+short accounts which accept both names). To keep short names working, do not
+downgrade past support for [provider login aliases](explanation::user-management).
 
 (ref::config-pwquality)=
 ## Configure password quality
