@@ -19,6 +19,10 @@ func (m *Manager) GetOldUserInfoFromDB(name string) (*types.UserInfo, error) {
 	return info, err
 }
 
+func ResolvePathForComparison(path string) string {
+	return resolvePathForComparison(path)
+}
+
 func CompareNewUserInfoWithUserInfoFromDB(newUserInfo, dbUserInfo types.UserInfo) bool {
 	return len(diffNormalizedUserInfo(newUserInfo, dbUserInfo)) == 0
 }
