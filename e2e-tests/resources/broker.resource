@@ -496,17 +496,19 @@ Check That Device Was Registered
     ...
     ...               On successful registration the broker stores the device registration
     ...               data in the user's cached token at
-    ...               <SNAP_DATA>/<issuer>/<username>/token.json. The data is held in the
-    ...               'DeviceRegistrationData' field, which is null when the device is not
-    ...               registered and a (base64-encoded) string once it is. We assert over
-    ...               SSH because the on-disk state is the authoritative outcome and is not
-    ...               observable on screen.
+    ...               <SNAP_DATA>/<issuer>/<provider-id-or-username>/token.json. The data
+    ...               is held in the 'DeviceRegistrationData' field, which is null when the
+    ...               device is not registered and a (base64-encoded) string once it is. We
+    ...               assert over SSH because the on-disk state is the authoritative outcome
+    ...               and is not observable on screen.
     [Arguments]    ${username}
-    # The issuer (tenant-specific) is part of the path, so glob across issuer dirs.
+    # The issuer (tenant-specific) is part of the path, and the user directory
+    # is keyed by stable provider ID after migration (or username on legacy
+    # caches), so match the cached UserInfo.name inside token.json.
     # 'current' is a symlink to the snap revision, so '-L' is needed to descend
     # into it.
     ${token_path} =    SSH.Execute
-    ...    sudo find -L /var/snap/${BROKER_SNAP_NAME}/current -path '*/${username}/token.json'
+    ...    sudo find -L /var/snap/${BROKER_SNAP_NAME}/current -name token.json -exec jq -r --arg u '${username.lower()}' 'if (.UserInfo.name // "" | ascii_downcase) == $u then input_filename else empty end' {} + | head -n 1
     Should Not Be Empty    ${token_path}
     ...    msg=No token.json found for ${username}; device auth did not cache a token.
     # DeviceRegistrationData is null when the device is not registered and a
