@@ -23,6 +23,13 @@
 #GID_MIN: 10000
 #GID_MAX: 60000
 
+## Use the part before "@" as the Unix name for new users.
+## Users still sign in with their full provider name the first time.
+## First-time logins to remote brokers must include "@domain".
+## If the short name is already in use, authd keeps the full name.
+## Changing this option does not rename existing users or move their homes.
+#use_short_usernames: false
+
 ## PAM service settings.
 ##
 ## Brute-force mitigation settings applied to all PAM services by default.
