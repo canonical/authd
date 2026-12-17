@@ -102,6 +102,10 @@ func handleUserUpdate(db queryable, u UserRow) error {
 	// must not reset it. Without this, an IdP-side username change would silently re-enable a
 	// disabled account.
 	u.Locked = existingUser.Locked
+	u.NameIsLocalOverride = existingUser.NameIsLocalOverride
+	if u.NameIsLocalOverride && u.ProviderUsername == "" {
+		u.ProviderUsername = existingUser.ProviderUsername
+	}
 
 	return insertOrUpdateUserByID(db, u)
 }
@@ -398,6 +402,78 @@ func (m *Manager) SetShell(username, shell string) error {
 	}
 	if rowsAffected == 0 {
 		return NewUserNotFoundError(username)
+	}
+	return nil
+}
+
+// SetUserName updates the user's Unix name and, when renamePrivate is true,
+// its private group without changing their IDs, home directory or provider
+// identity. Pass the previous override flag and original renamePrivate decision
+// when undoing a rename so rollback cannot reclassify a shared primary group.
+func (m *Manager) SetUserName(oldName, newName string, nameIsLocalOverride, renamePrivate bool) (err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to start transaction: %w", err)
+	}
+	defer func() {
+		err = commitOrRollBackTransaction(err, tx)
+	}()
+
+	u, err := userByName(tx, oldName)
+	if err != nil {
+		return err
+	}
+
+	conflict, err := userLoginNameConflict(tx, newName, u.UID)
+	if err != nil {
+		return fmt.Errorf("failed to check if username %q is in use: %w", newName, err)
+	}
+	if conflict != "" {
+		return fmt.Errorf("username %q already in use", newName)
+	}
+
+	if _, err := tx.Exec(`UPDATE users SET name = ?, name_is_local_override = ? WHERE uid = ?`,
+		newName, nameIsLocalOverride, u.UID); err != nil {
+		return fmt.Errorf("failed to update username: %w", err)
+	}
+	if oldName == newName || !renamePrivate {
+		return nil
+	}
+
+	return renamePrivateGroup(tx, u, newName)
+}
+
+func renamePrivateGroup(tx queryable, u UserRow, newName string) error {
+	group, err := groupByID(tx, u.GID)
+	if errors.Is(err, NoDataFoundError{}) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get primary group of user %q: %w", u.Name, err)
+	}
+	if !IsPrivateGroupForUser(group, u) {
+		return nil
+	}
+
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM groups WHERE name = ?1 OR ugid = ?1)`, newName).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check if group %q is in use: %w", newName, err)
+	}
+	if exists {
+		return fmt.Errorf("group %q already in use", newName)
+	}
+
+	var ugid string
+	err = tx.QueryRow(`UPDATE groups SET name = ?1, ugid = ?1 WHERE gid = ?2 RETURNING ugid`, newName, group.GID).Scan(&ugid)
+	if err != nil {
+		return fmt.Errorf("failed to rename private group of user %q: %w", u.Name, err)
+	}
+	// Older schemas can store a numeric UGID as an integer, losing leading zeros.
+	if ugid != newName {
+		return fmt.Errorf("group %q cannot be stored as a private group in this database", newName)
 	}
 	return nil
 }

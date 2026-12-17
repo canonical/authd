@@ -45,4 +45,4 @@ users_to_groups:
       gid: 22222
     - uid: 3333
       gid: 33333
-schema_version: 4
+schema_version: 5

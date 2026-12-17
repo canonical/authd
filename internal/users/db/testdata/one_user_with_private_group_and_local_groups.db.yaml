@@ -1,0 +1,40 @@
+users:
+    - name: user1
+      uid: 1111
+      gid: 11111
+      gecos: User1
+      dir: /home/user1
+      broker_id: broker-id
+      provider_id: providerid-user1
+      provider_username: user1@example.com
+    - name: user2
+      uid: 2222
+      gid: 22222
+      broker_id: broker-id
+      provider_id: providerid-user2
+      provider_username: user2@example.com
+    - name: user3
+      uid: 3333
+      gid: 33333
+groups:
+    - name: user1
+      gid: 11111
+      ugid: user1
+    - name: user2
+      gid: 22222
+      ugid: other-ugid
+    - name: sharedgroup
+      gid: 44444
+      ugid: sharedgroup-id
+users_to_groups:
+    - uid: 1111
+      gid: 11111
+    - uid: 2222
+      gid: 22222
+users_to_local_groups:
+    - uid: 1111
+      group_name: localgroup1
+    - uid: 1111
+      group_name: localgroup2
+    - uid: 2222
+      group_name: localgroup1
