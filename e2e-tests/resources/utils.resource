@@ -70,7 +70,18 @@ Try Select User
     Match Text    Password    confidence=88
 
 Log Out
-    SSH.Execute    loginctl terminate-seat seat0
+    # GDM can show the greeter before the old GNOME session has stopped.
+    ${session_id} =    SSH.Execute    loginctl show-seat seat0 -p ActiveSession --value
+    Should Not Be Empty    ${session_id}
+    ${uid} =    SSH.Execute    loginctl show-session ${session_id} -p User --value
+    Should Not Be Empty    ${uid}
+    SSH.Execute    loginctl terminate-user ${uid}
+    Wait Until Keyword Succeeds    2 min    1 sec    User Manager Should Be Stopped    ${uid}
+
+User Manager Should Be Stopped
+    [Arguments]    ${uid}
+    ${state} =    SSH.Execute    systemctl show --property=ActiveState --value user@${uid}.service
+    Should Be Equal    ${state}    inactive    msg=user@${uid}.service is ${state}, expected inactive
 
 Lock Screen
     ${session_id}=    SSH.Execute    loginctl show-seat seat0 -p ActiveSession --value
