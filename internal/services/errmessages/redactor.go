@@ -61,8 +61,8 @@ func FormatErrorMessage(ctx context.Context, method string, req, reply any, cc *
 	// regular error without annotation
 	case codes.Unknown:
 		message = st.Message()
-	// likely means that IsAuthenticated got cancelled, so we need to keep the error intact
-	case codes.Canceled:
+	// Keep cancellation errors and unknown-user results intact for the PAM client.
+	case codes.Canceled, codes.NotFound:
 		return err
 	case codes.PermissionDenied:
 		// permission denied, just format it

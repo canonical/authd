@@ -436,8 +436,8 @@ func (s Service) userPreCheck(ctx context.Context, username string) (types.UserE
 		return types.UserEntry{}, fmt.Errorf("user data from broker invalid: %v", err)
 	}
 
-	// Register a temporary user with a unique UID. If the user authenticates successfully, the user will be added to
-	// the database with the same UID.
+	// Reserve a UID for the full login name. Authentication chooses the Unix
+	// name and home later, when it can check that the short name is still free.
 	owner, err := permissions.PeerProcess(ctx)
 	if err != nil {
 		return types.UserEntry{}, err

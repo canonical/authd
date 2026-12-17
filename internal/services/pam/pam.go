@@ -22,6 +22,7 @@ import (
 	"github.com/canonical/authd/internal/decorate"
 	"github.com/canonical/authd/internal/proto/authd"
 	"github.com/canonical/authd/internal/services/permissions"
+	"github.com/canonical/authd/internal/sshservice"
 	"github.com/canonical/authd/internal/users"
 	"github.com/canonical/authd/internal/users/tempentries"
 	"github.com/canonical/authd/internal/users/types"
@@ -357,6 +358,21 @@ func (s Service) SelectBroker(ctx context.Context, req *authd.SBRequest) (resp *
 		storedBrokerID = identity.BrokerID
 		userProviderID = identity.ProviderID
 		unixUsername = identity.Name
+	} else if brokerID != brokers.LocalBrokerName && s.userManager.ShortUsernameAllowed() && !strings.Contains(username, "@") {
+		// A name not yet known to authd may still belong to a local account.
+		_, lookupErr := lookupUserByName(loginName)
+		var unknown user.UnknownUserError
+		if errors.As(lookupErr, &unknown) && loginName != username {
+			_, lookupErr = lookupUserByName(username)
+		}
+		if errors.As(lookupErr, &unknown) {
+			return nil, status.Errorf(codes.NotFound,
+				"unknown user %q: log in with the full username, including the domain", username)
+		}
+		if lookupErr != nil {
+			log.Errorf(ctx, "SelectBroker: Could not check name %q in NSS: %v", loginName, lookupErr)
+			return nil, status.Errorf(codes.FailedPrecondition, "could not check name %q in NSS", loginName)
+		}
 	}
 	if storedBrokerID != "" && storedBrokerID != brokerID {
 		log.Errorf(ctx, "SelectBroker: User %q is bound to broker %q and cannot authenticate with broker %q", username, storedBrokerID, brokerID)
@@ -598,6 +614,28 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		}
 	}
 
+	// Clear prior failed-auth penalties as soon as the account update is
+	// committed, even if an SSH enrollment asks the user to reconnect with
+	// their new short Unix name.
+	s.failedAuths.recordSuccess(serviceName, username)
+	if uInfo.Name != "" && uInfo.Name != username {
+		s.failedAuths.recordSuccess(serviceName, uInfo.Name)
+	}
+
+	if isSSHOrUnknownService(serviceName) &&
+		s.userManager.ShortNameNeedsNewConnection(loginName, uInfo.Name, uInfo.UID) {
+		messageData, err := json.Marshal(map[string]string{
+			"message": fmt.Sprintf("Connect again with the Unix username %q.", uInfo.Name),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &authd.IAResponse{
+			Access: auth.DeniedMaxTries,
+			Msg:    string(messageData),
+		}, nil
+	}
+
 	// IAResponse.Msg carries a JSON {"message": ...} envelope (or an empty
 	// string when there is no message), matching the format expected by the
 	// PAM client's parseAuthData parser.
@@ -609,11 +647,6 @@ func (s Service) IsAuthenticated(ctx context.Context, req *authd.IARequest) (res
 		} else {
 			msg = string(messageData)
 		}
-	}
-
-	s.failedAuths.recordSuccess(serviceName, username)
-	if uInfo.Name != "" && uInfo.Name != username {
-		s.failedAuths.recordSuccess(serviceName, uInfo.Name)
 	}
 
 	return &authd.IAResponse{
@@ -760,6 +793,15 @@ func checkUserUID(uid uint32) (uint32, error) {
 		return 0, errors.New("users cannot be root")
 	}
 	return uid, nil
+}
+
+// isSSHOrUnknownService reports whether serviceName may be an sshd session.
+// Named non-SSH PAM services (login, su, sddm, xrdp-sesman, etc.) resolve to
+// their own /etc/pam.d entry, while the configured sshd service and
+// unconfigured/omitted services (which pamServiceName maps to
+// pamDefaultService) keep the reconnect guard.
+func isSSHOrUnknownService(serviceName string) bool {
+	return sshservice.IsSSH(serviceName) || serviceName == "" || serviceName == pamDefaultService
 }
 
 // pamServiceName returns the name of the service whose configuration PAM uses
