@@ -36,11 +36,11 @@ Disable Broker And Purge Config
     SSH.Execute    systemctl restart authd.service
 
 Log In With Remote User Through CLI: QR Code
-    [Arguments]    ${username}    ${local_password}
+    [Arguments]    ${username}    ${local_password}    ${expected_username}=${username}
     Start Log In With Remote User Through CLI: QR Code    ${username}
     Select Provider
     Continue Log In With Remote User: Authenticate In External Browser
-    Continue Log In With Remote User Through CLI: Define Local Password    ${username}    ${local_password}
+    Continue Log In With Remote User Through CLI: Define Local Password    ${expected_username}    ${local_password}
 
 Start Log In With Remote User Through CLI: QR Code
     [Arguments]    ${username}
@@ -132,7 +132,7 @@ Wait For Shell Prompt After Login
     Fail    ${error}
 
 Log In With Remote User Through CLI: Local Password
-    [Arguments]    ${username}    ${local_password}
+    [Arguments]    ${username}    ${local_password}    ${expected_username}=${username}
     Hid.Type String    clear
     Hid.Keys Combo    Return
     Hid.Type String    su ${username}
@@ -140,7 +140,9 @@ Log In With Remote User Through CLI: Local Password
     Match Text    regex:Enter\\s*your\\s*(?:local\\s*)?password:    120
     Hid.Type String    ${local_password}
     Hid.Keys Combo    Return
-    Wait For Shell Prompt After Login    ${username.lower()}@ubuntu:~$
+    # Match the user@host prefix with fuzzy OCR (same as QR-code login), since
+    # plain su keeps the caller's working directory instead of rendering ~.
+    Wait For Shell Prompt After Login    ${expected_username.lower()}@ubuntu:
 
 Check That su To Local User Goes To Local Broker
     Hid.Type String    su ubuntu
@@ -278,6 +280,11 @@ Continue Log In With Remote User Through SSH: QR Code
 
 Continue Log In With Remote User Through SSH: Define Local Password
     [Arguments]    ${username}    ${local_password}
+    Set Local Password Through SSH    ${local_password}
+    Match Text    ${username}@ubuntu:~$    120
+
+Set Local Password Through SSH
+    [Arguments]    ${local_password}
     Match Text    Create a local password:    120
     Hid.Type String    ${local_password}
     Hid.Keys Combo    Return
@@ -286,13 +293,11 @@ Continue Log In With Remote User Through SSH: Define Local Password
     Hid.Type String    ${local_password}
     Hid.Keys Combo    Return
 
-    Match Text    ${username}@ubuntu:~$    120
-
 Log In With Remote User Through SSH: Local Password
     [Arguments]    ${username}    ${local_password}    ${expected_username}=${username}
     Hid.Type String    ssh ${username}@localhost
     Hid.Keys Combo    Return
-    Match Text    regex:Enter\\s*your\\s*(?:local\\s*)?password:    120
+    Match Text    regex:(?:Enter\\s*your\\s*(?:local\\s*)?|\\S+@localhost's\\s*)password:    120
     Hid.Type String    ${local_password}
     Hid.Keys Combo    Return
     Match Text    ${expected_username}@ubuntu:~$    120

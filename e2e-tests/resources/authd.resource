@@ -7,9 +7,18 @@ Resource         ./utils.resource
 
 *** Variables ***
 ${local_password}    qwer1234
+${AUTHD_CFG}         /etc/authd/authd.yaml
 
 
 *** Keywords ***
+Change Authd Configuration
+    [Documentation]    Set an existing top-level config key, verify the value, and restart authd.
+    [Arguments]    ${config_key}    ${config_value}
+    SSH.Execute    sed -i 's|^#*${config_key}:.*|${config_key}: ${config_value}|' ${AUTHD_CFG}
+    ${value} =    SSH.Execute    grep '^${config_key}:' ${AUTHD_CFG}
+    Should Be Equal    ${value}    ${config_key}: ${config_value}
+    SSH.Execute    systemctl restart authd.service
+
 Disable Authd Socket And Service
     SSH.Execute    systemctl mask --now authd.socket
     SSH.Execute    systemctl mask --now authd.service
