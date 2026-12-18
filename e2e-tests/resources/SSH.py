@@ -1,4 +1,5 @@
 import os.path
+import subprocess
 
 import ExecUtils
 from robot.api import logger
@@ -8,9 +9,66 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SSH_SCRIPT = os.path.abspath(os.path.join(SCRIPT_DIR, "ssh.sh"))
 SCP_SCRIPT = os.path.abspath(os.path.join(SCRIPT_DIR, "../vm/scp.sh"))
 
+# Shell commands that show what a timed-out command was waiting for. Each part
+# has its own time limit and output limit, and a failing part does not stop the
+# others, so the report stays short even when the guest is stuck.
+TIMEOUT_DIAGNOSTICS = (
+    "date -u; uptime; systemctl is-system-running; "
+    "echo '--- processes'; "
+    "ps -eo pid,ppid,stat,etime,args --sort=start_time "
+    "| grep -E '[a]pt|[d]pkg|[s]nap|[n]eedrestart|[u]nattended|[p]ackagekit' "
+    "| cut -c1-200 | head -n 30; "
+    "echo '--- systemd jobs'; timeout 5 systemctl list-jobs --no-pager | head -n 20; "
+    "echo '--- snap changes'; timeout 5 snap changes 2>&1 | tail -n 10; "
+    "echo '--- apt term.log'; tail -n 15 /var/log/apt/term.log 2>&1 | cut -c1-200; "
+    "echo '--- snapd journal'; "
+    "timeout 5 journalctl -u snapd --no-pager -n 15 2>&1 | cut -c1-200"
+)
+DIAGNOSTICS_TIMEOUT = 20
+
+
+def log_vm_state_after_timeout(command: str, timeout: int | None) -> None:
+    """
+    Log what the VM is doing after an SSH command timed out.
+
+    This only reports. It never raises, so the caller still fails with the
+    original timeout.
+    """
+    try:
+        result = ExecUtils.run(
+            [SSH_SCRIPT, "--", TIMEOUT_DIAGNOSTICS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=DIAGNOSTICS_TIMEOUT,
+        )
+        output = (result.stdout + result.stderr).strip()
+        logger.warn(
+            f"VM state after {command!r} timed out after {timeout} seconds "
+            f"(diagnostics exit status {result.returncode}):\n{output}"
+        )
+    except Exception as e:
+        logger.warn(
+            f"Could not get the VM state after {command!r} timed out "
+            f"after {timeout} seconds: {e!r}"
+        )
+
 
 @library
 class SSH:
+    def _run(self, command: str, check: bool, timeout: int | None):
+        try:
+            return ExecUtils.run(
+                [SSH_SCRIPT, "--", command],
+                check=check,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            log_vm_state_after_timeout(command, timeout)
+            raise
+
     @keyword
     async def execute(self, command: str, timeout: int | None = 30) -> str:
         """
@@ -24,13 +82,7 @@ class SSH:
         Returns:
             The output of the command.
         """
-        result = ExecUtils.run(
-            [SSH_SCRIPT, "--", command],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        result = self._run(command, check=True, timeout=timeout)
 
         stdout = result.stdout.strip()
         if len(stdout) == 0:
@@ -53,13 +105,7 @@ class SSH:
         """
         Run a command via SSH and return stdout, stderr, and its exit status.
         """
-        result = ExecUtils.run(
-            [SSH_SCRIPT, "--", command],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        result = self._run(command, check=False, timeout=timeout)
 
         stdout = result.stdout.strip()
         if len(stdout) == 0:
