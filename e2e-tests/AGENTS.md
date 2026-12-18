@@ -223,6 +223,11 @@ These come straight from patterns the existing suite relies on — reproduce the
 - **Prefer `regex:` matches** for anything variable. `Find Text` / `Match Text`
   accept `regex:<pattern>`; use it instead of brittle exact strings when the
   text contains values that vary or that OCR renders inconsistently.
+- **Match wrapped messages with a regex.** When a message can wrap across OCR
+  text boxes (for example in the GDM greeter), `Match Text` may not find it.
+  Use `Read Text` with `Should Match Regexp` and `\s+` between the words, as in
+  `Check GDM Shows Unix GID Denial` in
+  `tests/entra_unix_uid_gid_provisioning.robot`.
 - **Scope with a `region`** when a short string risks matching elsewhere on
   screen, or when OCR is unreliable over the full frame.
 - **Give realistic timeouts.** `Match Text` waits up to its timeout for text to

@@ -225,6 +225,46 @@ automatically. The setting overrides suite-specific snapshots, including the
 stable snapshots used by migration tests, so use it only with compatible test
 suites. Leave it unset for normal isolated and CI runs.
 
+### Entra Unix ID fixtures
+
+Like the passwordless suite, `entra_unix_uid_gid_provisioning.robot` runs when
+the dedicated account credentials are configured and skips otherwise. There is
+no separate enable flag. Set `E2E_UNIX_IDS_USER`, `E2E_UNIX_IDS_PASSWORD`, and
+`E2E_UNIX_IDS_TOTP_SECRET` in the Microsoft Entra broker's `.env` file. These
+credentials belong to one dedicated account. The shared `E2E_USER` account is
+not used by this suite.
+
+The suite's tenant fixture values live in `e2e-tests/resources/broker_vars.py`:
+the expected UID (`100321`) and GID (`200321`), the group name
+(`e2e-test-group-ext`) and its Entra object ID (the expected UGID), and the
+short attribute names `Linux_UID` and `Linux_GID`. They describe the dedicated
+account `e2e-test-ext`. The suite derives the full attribute names from
+`AUTHD_MSENTRAID_CLIENT_ID` where it needs them. Change these values together
+with the tenant.
+
+The dedicated account and tenant must keep these invariants:
+
+- Every group of the dedicated account has a `Linux_GID` value, except groups
+  with the `linux-` prefix (such as `linux-sudo`), which map to local groups
+  and are exempt. The account has a `Linux_UID` value.
+- The `Linux_GID_empty` extension property targets `Group` and the
+  `Linux_UID_empty` extension property targets `User`. Nobody ever sets a
+  value on either property.
+
+```bash
+./e2e-tests/run-tests.sh --broker authd-msentraid --release resolute \
+    e2e-tests/tests/entra_unix_uid_gid_provisioning.robot
+```
+
+In GitHub CI, configure the `E2E_MSENTRA_UNIX_IDS_USERNAME` and
+`E2E_MSENTRA_UNIX_IDS_PASSWORD` secrets for the dedicated account. The TOTP seed
+comes from one secret per release to avoid replaying a code across parallel
+release jobs: `E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_NOBLE`,
+`E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_RESOLUTE`,
+`E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_STONKING`, and
+`E2E_MSENTRA_UNIX_IDS_TOTP_SECRET_DEVEL`. The reusable workflows forward these
+credentials to the runner.
+
 ## Running in GitHub CI
 
 By default, GitHub CI runs the end-to-end tests against `authd-msentraid` on all

@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 	"github.com/canonical/authd/internal/testutils/golden"
 	"github.com/canonical/authd/log"
 	"github.com/golang-jwt/jwt/v5"
+	msgraphmodels "github.com/microsoftgraph/msgraph-sdk-go/models"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 )
@@ -36,6 +39,1038 @@ func TestNew(t *testing.T) {
 	p := msentraid.New()
 
 	require.NotEmpty(t, p, "New should return a non-empty provider")
+}
+
+func TestParseUnixID(t *testing.T) {
+	t.Parallel()
+
+	// The Graph SDK stores extension property numbers as *float64, and String or
+	// Boolean typed properties as *string or *bool. The fixtures use those shapes.
+	stringValue := "1001"
+	boolValue := true
+
+	tests := map[string]struct {
+		value   any
+		want    *uint32
+		wantErr bool
+	}{
+		"Nil_pointer":                    {value: (*float64)(nil)},
+		"Pointer_to_integer":             {value: new(float64(1001)), want: new(uint32(1001))},
+		"Max_int32_is_accepted":          {value: new(float64(math.MaxInt32)), want: new(uint32(math.MaxInt32))},
+		"Negative_is_rejected":           {value: new(float64(-1)), wantErr: true},
+		"Zero_is_rejected":               {value: new(float64(0)), wantErr: true},
+		"Fraction_is_rejected":           {value: new(float64(1001.5)), wantErr: true},
+		"Too_large_is_rejected":          {value: new(float64(2147483648)), wantErr: true},
+		"Far_too_large_is_rejected":      {value: new(1e100), wantErr: true},
+		"Reserved_65534":                 {value: new(float64(65534)), wantErr: true},
+		"Reserved_65535":                 {value: new(float64(65535)), wantErr: true},
+		"Before_systemd_dynamic_range":   {value: new(float64(61183)), want: new(uint32(61183))},
+		"Start_of_systemd_dynamic_range": {value: new(float64(61184)), wantErr: true},
+		"End_of_systemd_dynamic_range":   {value: new(float64(65519)), wantErr: true},
+		"After_systemd_dynamic_range":    {value: new(float64(65520)), want: new(uint32(65520))},
+		"Bare_float64_is_rejected":       {value: float64(1001), wantErr: true},
+		"String_property_is_rejected":    {value: &stringValue, wantErr: true},
+		"Bool_property_is_rejected":      {value: &boolValue, wantErr: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := msentraid.ParseUnixID(tc.value)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestProcessSecurityGroupsWithGID(t *testing.T) {
+	t.Parallel()
+
+	makeGroup := func(id, name string, gid any) msgraphmodels.Groupable {
+		group := msgraphmodels.NewGroup()
+		group.SetId(&id)
+		group.SetDisplayName(&name)
+		securityEnabled := true
+		group.SetSecurityEnabled(&securityEnabled)
+		group.SetAdditionalData(map[string]any{"extension_gidNumber": gid})
+		return group
+	}
+
+	t.Run("Valid_remote_and_local_groups", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("remote-id", "Engineering", new(float64(2001))),
+			makeGroup("local-id", "linux-sudo", new(float64(9999))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 2)
+		require.Equal(t, "engineering", groups[0].Name)
+		require.Equal(t, "remote-id", groups[0].UGID)
+		require.NotNil(t, groups[0].GID)
+		require.Equal(t, uint32(2001), *groups[0].GID)
+		require.Equal(t, info.Group{Name: "sudo"}, groups[1])
+	})
+
+	t.Run("Conflicting_duplicate_GIDs_are_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("second", "engineering", new(float64(2002))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Nil(t, groups[0].GID)
+	})
+
+	t.Run("Equal_GIDs_for_distinct_groups_with_the_same_name_are_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("second", "engineering", new(float64(2001))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Equal(t, []info.Group{{Name: "engineering", UGID: "first"}}, groups)
+	})
+
+	t.Run("Same_group_returned_twice_keeps_its_GID", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("first", "Engineering", new(float64(2001))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Equal(t, uint32(2001), *groups[0].GID)
+	})
+
+	t.Run("Same_GID_for_different_group_names_is_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("second", "ops", new(float64(2001))),
+			makeGroup("third", "staff", new(float64(2003))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 3)
+		require.Nil(t, groups[0].GID)
+		require.Nil(t, groups[1].GID)
+		require.NotNil(t, groups[2].GID)
+		require.Equal(t, uint32(2003), *groups[2].GID)
+	})
+
+	t.Run("Local_groups_do_not_conflict_with_remote_GIDs", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("local-id", "linux-sudo", new(float64(2001))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 2)
+		require.Equal(t, uint32(2001), *groups[0].GID)
+		require.Nil(t, groups[1].GID)
+	})
+
+	t.Run("Malformed_GID_is_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("remote-id", "Engineering", "2001"),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Nil(t, groups[0].GID)
+	})
+
+	t.Run("Missing_GID_is_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("remote-id", "Engineering", nil),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Nil(t, groups[0].GID)
+	})
+
+	t.Run("Duplicate_missing_and_valid_GIDs_are_omitted", func(t *testing.T) {
+		t.Parallel()
+
+		groups, err := msentraid.ProcessSecurityGroupsWithGID([]msgraphmodels.Groupable{
+			makeGroup("first", "Engineering", "not-a-number"),
+			makeGroup("second", "engineering", new(float64(2002))),
+		}, "extension_gidNumber")
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Nil(t, groups[0].GID)
+	})
+}
+
+func TestGroupSelectFields(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, []string{"id", "displayName", "securityEnabled", "groupTypes"}, msentraid.GroupSelectFields(""))
+	require.Equal(t, []string{"id", "displayName", "securityEnabled", "groupTypes", "extension_abc_gidNumber"}, msentraid.GroupSelectFields("extension_abc_gidNumber"))
+}
+
+func TestGraphScopesForUnixAttributes(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		config info.UnixAttributeConfig
+		want   []string
+	}{
+		"Groups_only": {
+			want: nil,
+		},
+		"GID_only": {
+			config: info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber"},
+			want:   nil,
+		},
+		"UID": {
+			config: info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+			want:   []string{"User.Read"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := msentraid.GraphScopesForUnixAttributes(tc.config)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMissingGraphScope(t *testing.T) {
+	t.Parallel()
+
+	requiredScopes := []string{"GroupMember.Read.All", "User.Read"}
+	require.Empty(t, msentraid.MissingGraphScope(requiredScopes, requiredScopes))
+	require.Equal(
+		t,
+		"User.Read",
+		msentraid.MissingGraphScope([]string{"GroupMember.Read.All"}, requiredScopes),
+	)
+}
+
+func TestMissingGraphScopeAcceptsUserReadAllForUserRead(t *testing.T) {
+	t.Parallel()
+
+	require.Empty(t, msentraid.MissingGraphScope([]string{"User.Read.All"}, []string{"User.Read"}))
+	require.Equal(
+		t,
+		"User.Read",
+		msentraid.MissingGraphScope([]string{"GroupMember.Read.All"}, []string{"User.Read"}),
+	)
+	require.Equal(
+		t,
+		"User.Read.All",
+		msentraid.MissingGraphScope([]string{"User.Read"}, []string{"User.Read.All"}),
+	)
+}
+
+func TestEnrichUserWithUnixAttributesRequiresUserReadForMandatoryUID(t *testing.T) {
+	t.Parallel()
+
+	var userRequests, groupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/me":
+			userRequests.Add(1)
+			http.Error(w, "unexpected Graph request", http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/me/transitiveMemberOf/graph.group"):
+			groupRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"value":[]}`)
+		default:
+			http.Error(w, "unexpected Graph request", http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"scp": "GroupMember.Read.All",
+	})
+	accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+	require.NoError(t, err)
+
+	_, err = msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: accessTokenString},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+	require.ErrorContains(t, err, "missing the User.Read permission")
+	var displayErr *providerErrors.ForDisplayError
+	require.ErrorAs(t, err, &displayErr)
+	require.True(t, displayErr.PolicyDenial)
+	require.Zero(t, userRequests.Load())
+	require.Zero(t, groupRequests.Load())
+}
+
+func TestEnrichUserWithUnixAttributesDoesNotLogDeviceRegistrationData(t *testing.T) {
+	registrationData := []byte(`{"cert_key":"registration-secret"} trailing`)
+	var loggedMessage string
+	log.SetLevelHandler(log.NoticeLevel, func(_ context.Context, _ log.Level, format string, args ...interface{}) {
+		loggedMessage = fmt.Sprintf(format, args...)
+	})
+	t.Cleanup(func() {
+		log.SetLevelHandler(log.NoticeLevel, nil)
+	})
+
+	_, err := msentraid.New().GetGroups(
+		context.Background(),
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: "invalid-token"},
+		nil,
+		registrationData,
+		true,
+	)
+	require.Error(t, err)
+	require.Contains(t, loggedMessage, "Could not decode device registration data")
+	require.NotContains(t, loggedMessage, "registration-secret")
+}
+
+func TestEnrichUserWithUnixAttributesNeedsOnlyGroupScopeForGID(t *testing.T) {
+	t.Parallel()
+
+	gid := uint32(2001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+		info.GroupFetchResult{
+			Groups: []info.Group{{
+				Name: "engineering",
+				UGID: "group-id",
+				GID:  &gid,
+			}},
+		},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		nil,
+		nil,
+		nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber"},
+	)
+	require.NoError(t, err)
+	require.Len(t, got.Groups, 1)
+	require.NotNil(t, got.Groups[0].GID)
+	require.Equal(t, uint32(2001), *got.Groups[0].GID)
+}
+
+func TestEnrichUserWithUnixAttributes(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	var userRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/me":
+			userRequests.Add(1)
+			if got := r.URL.Query().Get("$select"); got != "extension_uidNumber" {
+				rec.Recordf("unexpected $select: %q", got)
+				http.Error(w, "unexpected request", http.StatusNotImplemented)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"extension_uidNumber":1001}`)
+		default:
+			rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"scp": "GroupMember.Read.All User.Read",
+		"oid": "user-id",
+	})
+	accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+	require.NoError(t, err)
+
+	gid := uint32(2001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+		info.GroupFetchResult{Groups: []info.Group{{
+			Name: "engineering",
+			UGID: "group-id",
+			GID:  &gid,
+		}}},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: accessTokenString},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{
+			UIDAttribute: "extension_uidNumber",
+			GIDAttribute: "extension_gidNumber",
+		},
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+	require.Len(t, got.Groups, 1)
+	require.NotNil(t, got.Groups[0].GID)
+	require.Equal(t, uint32(2001), *got.Groups[0].GID)
+	require.Equal(t, int32(1), userRequests.Load())
+}
+
+func TestEnrichUserWithUnixAttributesRequiredGIDDeniesAmbiguousGroups(t *testing.T) {
+	t.Parallel()
+
+	makeGroup := func(id, name string, gid any) msgraphmodels.Groupable {
+		group := msgraphmodels.NewGroup()
+		group.SetId(&id)
+		group.SetDisplayName(&name)
+		securityEnabled := true
+		group.SetSecurityEnabled(&securityEnabled)
+		group.SetAdditionalData(map[string]any{"extension_gidNumber": gid})
+		return group
+	}
+
+	for name, graphGroups := range map[string][]msgraphmodels.Groupable{
+		"Same_name": {
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("second", "Engineering", new(float64(2001))),
+		},
+		"Same_GID": {
+			makeGroup("first", "Engineering", new(float64(2001))),
+			makeGroup("second", "Ops", new(float64(2001))),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			groups, err := msentraid.ProcessSecurityGroupsWithGID(graphGroups, "extension_gidNumber")
+			require.NoError(t, err)
+			got, err := msentraid.New().EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+				info.GroupFetchResult{Groups: groups},
+				"client-id", "https://issuer.example/tenant/v2.0", nil, nil, nil,
+				info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber", GIDRequired: true},
+			)
+			require.ErrorIs(t, err, info.ErrUnixGIDRequired)
+			require.ErrorIs(t, err, info.ErrUnixAttributeMissing)
+			for _, group := range got.Groups {
+				require.Nil(t, group.GID)
+			}
+		})
+	}
+}
+
+func TestEnrichUserWithUnixAttributesKeepsOptionalUIDWhenClientCredentialsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.Recordf("unexpected request: %s %s", r.Method, r.URL.String())
+		http.Error(w, "temporary failure", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+
+	cachedUID := uint32(1001)
+	provider := msentraid.New()
+	provider.SetGraphClientSecret("client-secret")
+	got, err := provider.EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id"}}},
+		"client-id",
+		fmt.Sprintf("%s/tenant-id/v2.0", server.URL),
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, rec.Failures(), "client credentials lookup should be attempted")
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+	require.Equal(t, []info.Group{{Name: "engineering", UGID: "group-id"}}, got.Groups)
+}
+
+func TestEnrichUserWithUnixAttributesUsesClientCredentialsWithoutDeviceRegistration(t *testing.T) {
+	t.Parallel()
+
+	const (
+		clientID     = "client-id"
+		clientSecret = "client-secret"
+		tenantID     = "tenant-id"
+		userOID      = "user-id"
+		uidAttribute = "extension_uidNumber"
+	)
+
+	tests := map[string]struct {
+		required bool
+	}{
+		"Optional_UID_is_refreshed": {required: false},
+		"Required_UID_is_refreshed": {required: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var rec testutils.HandlerRecorder
+			var tokenEndpointCalled atomic.Bool
+			var graphEndpointCalled atomic.Bool
+			var mockServer *httptest.Server
+			mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/"+tenantID+"/oauth2/v2.0/token":
+					tokenEndpointCalled.Store(true)
+					if err := r.ParseForm(); err != nil {
+						rec.Recordf("failed to parse client credentials form: %v", err)
+						http.Error(w, "invalid form", http.StatusBadRequest)
+						return
+					}
+					if got := r.Form.Get("grant_type"); got != "client_credentials" {
+						rec.Recordf("unexpected grant_type: %q", got)
+					}
+					if got := r.Form.Get("client_id"); got != clientID {
+						rec.Recordf("unexpected client_id: %q", got)
+					}
+					if got := r.Form.Get("client_secret"); got != clientSecret {
+						rec.Recordf("unexpected client_secret: %q", got)
+					}
+					if got, want := r.Form.Get("scope"), mockServer.URL+"/.default"; got != want {
+						rec.Recordf("unexpected scope: got %q, want %q", got, want)
+					}
+
+					appToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+						"exp": time.Now().Add(time.Hour).Unix(),
+					})
+					appTokenStr, err := appToken.SignedString(testutils.MockKey)
+					if err != nil {
+						rec.Recordf("failed to sign app token: %v", err)
+						http.Error(w, "failed to sign token", http.StatusInternalServerError)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600}`, appTokenStr)
+
+				case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/"+userOID:
+					graphEndpointCalled.Store(true)
+					if got := r.URL.Query().Get("$select"); got != uidAttribute {
+						rec.Recordf("unexpected $select: %q", got)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, `{"extension_uidNumber":3001}`)
+
+				default:
+					rec.Recordf("unexpected request: %s %s", r.Method, r.URL.String())
+					http.Error(w, "unexpected request", http.StatusNotImplemented)
+				}
+			}))
+			t.Cleanup(mockServer.Close)
+
+			provider := msentraid.New()
+			provider.SetGraphClientSecret(clientSecret)
+			cachedUID := uint32(1001)
+			got, err := provider.EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.User{Name: "alice@example.com", UID: &cachedUID},
+				info.GroupFetchResult{},
+				clientID,
+				fmt.Sprintf("%s/%s/v2.0", mockServer.URL, tenantID),
+				&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+				map[string]any{"msgraph_host": mockServer.URL + "/v1.0"},
+				nil,
+				info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: tc.required},
+			)
+			require.NoError(t, err)
+			require.Empty(t, rec.Failures())
+			require.True(t, tokenEndpointCalled.Load(), "client credentials token endpoint should have been called")
+			require.True(t, graphEndpointCalled.Load(), "Graph users endpoint should have been called")
+			require.NotNil(t, got.UID)
+			require.Equal(t, uint32(3001), *got.UID)
+		})
+	}
+}
+
+func TestEnrichUserWithUnixAttributesDeviceRegistrationDoesNotUseClientCredentials(t *testing.T) {
+	// Replaces the PRT token exchange function, so it must not run in parallel.
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.Recordf("unexpected request: %s %s", r.Method, r.URL.String())
+		http.Error(w, "unexpected request", http.StatusNotImplemented)
+	}))
+	t.Cleanup(server.Close)
+
+	var prtCalls atomic.Int32
+	restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+		prtCalls.Add(1)
+		return "", errors.New("PRT exchange failed")
+	})
+	t.Cleanup(restore)
+
+	provider := msentraid.New()
+	provider.SetGraphClientSecret("client-secret")
+	_, err := provider.EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com"},
+		info.GroupFetchResult{},
+		"client-id",
+		fmt.Sprintf("%s/tenant-id/v2.0", server.URL),
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		map[string]any{"msgraph_host": server.URL},
+		[]byte("{}"),
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+	)
+	require.Error(t, err)
+	require.Empty(t, rec.Failures(), "a device-registration token must not fall back to client credentials")
+	require.Equal(t, int32(1), prtCalls.Load(), "the PRT exchange should be used for device-registration tokens")
+}
+
+func TestEnrichUserWithUnixAttributesRejectsRequiredUIDWithoutUserRead(t *testing.T) {
+	t.Parallel()
+
+	_, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		nil,
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+	require.ErrorIs(t, err, info.ErrUnixUIDRequired)
+}
+
+func TestEnrichUserWithUnixAttributesClearsNullUID(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/me":
+			_, _ = fmt.Fprint(w, `{"extension_uidNumber":null}`)
+		default:
+			rec.Recordf("unexpected Graph request: %s", r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"scp": "GroupMember.Read.All User.Read"})
+	accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+	require.NoError(t, err)
+	previousUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &previousUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: accessTokenString},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.Nil(t, got.UID)
+}
+
+func TestEnrichUserWithUnixAttributesRejectsUnavailableRequiredUID(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]string{
+		"Missing":   `{}`,
+		"Null":      `{"extension_uidNumber":null}`,
+		"Malformed": `{"extension_uidNumber":"1001"}`,
+	}
+	for name, userResponse := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var rec testutils.HandlerRecorder
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/me":
+					_, _ = fmt.Fprint(w, userResponse)
+				default:
+					rec.Recordf("unexpected Graph request: %s", r.URL.Path)
+					http.Error(w, "unexpected request", http.StatusNotImplemented)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"scp": "GroupMember.Read.All User.Read"})
+			accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+			require.NoError(t, err)
+
+			_, err = msentraid.New().EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+				info.GroupFetchResult{},
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: accessTokenString},
+				map[string]any{"msgraph_host": server.URL},
+				nil,
+				info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+			)
+			require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+			require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+			require.ErrorIs(t, err, info.ErrUnixUIDRequired)
+			require.ErrorIs(t, err, info.ErrUnixAttributeMissing)
+			require.Empty(t, rec.Failures())
+		})
+	}
+}
+
+func TestEnrichUserWithUnixAttributesClearsNullGID(t *testing.T) {
+	t.Parallel()
+
+	previousGID := uint32(2001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{
+			Name:   "alice@example.com",
+			Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &previousGID}},
+		},
+		info.GroupFetchResult{Groups: []info.Group{{
+			Name: "engineering",
+			UGID: "group-id",
+		}}},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		nil,
+		nil,
+		nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber"},
+	)
+	require.NoError(t, err)
+	require.Len(t, got.Groups, 1)
+	require.Nil(t, got.Groups[0].GID)
+}
+
+func unixEnrichmentTokenForTests(t *testing.T, scopes string) string {
+	t.Helper()
+
+	accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"scp": scopes,
+		"oid": "user-id",
+	})
+	accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+	require.NoError(t, err)
+	return accessTokenString
+}
+
+func TestEnrichUserWithUnixAttributesKeepsUIDWithoutUserRead(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	var userRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/me":
+			userRequests.Add(1)
+			_, _ = fmt.Fprint(w, `{"extension_uidNumber":3001}`)
+		default:
+			rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	// The token has no User.Read scope, so an optional UID keeps its cached value.
+	cachedUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+	require.Zero(t, userRequests.Load())
+}
+
+func TestEnrichUserWithUnixAttributesKeepsUIDWhenLookupFails(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/me":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"InternalServerError","message":"temporary failure"}}`)
+		default:
+			rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cachedUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All User.Read")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+}
+
+func TestEnrichUserWithUnixAttributesKeepsCachedGIDsWhenGIDLookupFails(t *testing.T) {
+	t.Parallel()
+
+	cachedGID := uint32(2001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{
+			Name:   "alice@example.com",
+			Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+		},
+		info.GroupFetchResult{
+			Groups: []info.Group{
+				{Name: "engineering", UGID: "group-id"},
+				{Name: "ops", UGID: "new-group-id"},
+			},
+			GIDAttributeError: errors.New("temporary failure"),
+		},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		nil,
+		nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber"},
+	)
+	require.NoError(t, err)
+	require.Len(t, got.Groups, 2)
+	require.Equal(t, "group-id", got.Groups[0].UGID)
+	require.NotNil(t, got.Groups[0].GID)
+	require.Equal(t, uint32(2001), *got.Groups[0].GID, "the cached GID of the same group should be kept")
+	require.Equal(t, "new-group-id", got.Groups[1].UGID)
+	require.Nil(t, got.Groups[1].GID)
+}
+
+func TestEnrichUserWithUnixAttributesReportsMissingRequiredGIDAsPartial(t *testing.T) {
+	t.Parallel()
+
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+		info.GroupFetchResult{Groups: []info.Group{{
+			Name: "engineering",
+			UGID: "group-id",
+		}}},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		nil,
+		nil,
+		nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber", GIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+	require.ErrorIs(t, err, info.ErrUnixGIDRequired)
+	require.ErrorIs(t, err, info.ErrUnixAttributeMissing)
+	require.Len(t, got.Groups, 1)
+	require.Nil(t, got.Groups[0].GID)
+}
+
+func TestEnrichUserWithUnixAttributesReportsMandatoryUIDLookupFailureAsPartial(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/me":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"InternalServerError","message":"temporary failure"}}`)
+		default:
+			rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cachedUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All User.Read")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+	require.NotErrorIs(t, err, info.ErrUnixAttributeMissing)
+	require.Empty(t, rec.Failures())
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+}
+
+func TestEnrichUserWithUnixAttributesReportsMandatoryGIDLookupFailureAsPartial(t *testing.T) {
+	t.Parallel()
+
+	cachedGID := uint32(2001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{
+			Name:   "alice@example.com",
+			Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+		},
+		info.GroupFetchResult{
+			Groups:            []info.Group{{Name: "engineering", UGID: "group-id"}},
+			GIDAttributeError: errors.New("temporary failure"),
+		},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		nil,
+		nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber", GIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+	require.ErrorIs(t, err, info.ErrUnixGIDRequired)
+	require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+	require.NotErrorIs(t, err, info.ErrUnixAttributeMissing)
+	require.Len(t, got.Groups, 1)
+	require.NotNil(t, got.Groups[0].GID)
+	require.Equal(t, uint32(2001), *got.Groups[0].GID)
+}
+
+// The tests below replace the token acquisition, so they must not run in parallel.
+func TestEnrichUserWithUnixAttributesReportsMandatoryUIDTokenRefusalAsPartial(t *testing.T) {
+	restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, scopes []string) (string, error) {
+		if slices.Contains(scopes, "User.Read") {
+			return "", errors.New("User.Read token acquisition refused")
+		}
+		return "", errors.New("unexpected scope request")
+	})
+	t.Cleanup(restore)
+
+	cachedUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		nil,
+		[]byte("{}"),
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: true},
+	)
+	require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+	var retryWithDeviceAuthError *providerErrors.RetryWithDeviceAuthError
+	require.False(t, errors.As(err, &retryWithDeviceAuthError), "an unclassified token acquisition failure must not trigger device re-registration")
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+}
+
+// The tests below replace the token acquisition, so they must not run in parallel.
+func TestEnrichUserWithUnixAttributesKeepsCachedUIDWhenUserReadTokenUnavailable(t *testing.T) {
+	var requestedScopes [][]string
+	restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, scopes []string) (string, error) {
+		requestedScopes = append(requestedScopes, scopes)
+		return "", errors.New("consent required for User.Read")
+	})
+	t.Cleanup(restore)
+
+	cachedUID := uint32(1001)
+	got, err := msentraid.New().EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Name: "alice@example.com", UID: &cachedUID},
+		info.GroupFetchResult{},
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		nil,
+		[]byte("{}"),
+		info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+	)
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"User.Read"}}, requestedScopes)
+	require.NotNil(t, got.UID)
+	require.Equal(t, uint32(1001), *got.UID)
+}
+
+// The tests below replace the token acquisition, so they must not run in parallel.
+func TestEnrichUserWithUnixAttributesDoesNotRetryDisabledDeviceOrRedirect(t *testing.T) {
+	tests := map[string]struct {
+		acquireErr error
+		wantErr    error
+	}{
+		"Device_disabled":      {acquireErr: himmelblau.ErrDeviceDisabled, wantErr: providerErrors.ErrDeviceDisabled},
+		"Invalid_redirect_URI": {acquireErr: himmelblau.ErrInvalidRedirectURI, wantErr: providerErrors.ErrInvalidRedirectURI},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var calls int
+			restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+				calls++
+				return "", tc.acquireErr
+			})
+			t.Cleanup(restore)
+
+			_, err := msentraid.New().EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+				info.GroupFetchResult{},
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+				nil,
+				[]byte("{}"),
+				info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+			)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotErrorIs(t, err, info.ErrUnixAttributePartial)
+			require.Equal(t, 1, calls, "a terminal error must not be retried with fewer scopes")
+		})
+	}
 }
 
 func TestNormalizeUsername(t *testing.T) {
@@ -277,7 +1312,577 @@ func TestGetGroups(t *testing.T) {
 			}
 			require.NoError(t, err, "GetUserInfo should not return an error")
 
-			golden.CheckOrUpdateYAML(t, got)
+			golden.CheckOrUpdateYAML(t, got.Groups)
+		})
+	}
+}
+
+func TestGetGroupsFetchesUnixGIDDataForEnrichment(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/me/transitiveMemberOf/graph.group" {
+			rec.Recordf("unexpected path: %s", r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+			return
+		}
+		fields := strings.Split(r.URL.Query().Get("$select"), ",")
+		wantFields := []string{"id", "displayName", "securityEnabled", "groupTypes", "extension_gidNumber"}
+		if len(fields) != len(wantFields) {
+			rec.Recordf("unexpected $select fields: %v", fields)
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+			return
+		}
+		for _, field := range wantFields {
+			if !slices.Contains(fields, field) {
+				rec.Recordf("missing $select field %q in %v", field, fields)
+				http.Error(w, "unexpected request", http.StatusNotImplemented)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"value":[{"id":"group-id","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":2001}]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	provider := msentraid.New()
+	provider.SetTokenScopesForGraphAPI([]string{"GroupMember.Read.All"})
+	provider.SetUnixGIDAttribute("extension_gidNumber")
+	result, err := provider.GetGroups(
+		context.Background(),
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		false,
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.NoError(t, result.GIDAttributeError)
+	require.Len(t, result.Groups, 1)
+	require.Equal(t, "engineering", result.Groups[0].Name)
+	require.Equal(t, "group-id", result.Groups[0].UGID)
+	require.NotNil(t, result.Groups[0].GID)
+	require.Equal(t, uint32(2001), *result.Groups[0].GID)
+}
+
+func TestGetGroupsFallsBackWhenUnixGIDAttributeCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	var rec testutils.HandlerRecorder
+	var selectedAttributeCalls atomic.Int32
+	var fallbackCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("$select"), "extension_gidNumber") {
+			selectedAttributeCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"InvalidRequest","message":"property does not exist"}}`)
+			return
+		}
+		fallbackCalls.Add(1)
+		if selectFields := r.URL.Query().Get("$select"); selectFields != "" {
+			rec.Recordf("fallback request must not send $select, got %q", selectFields)
+			http.Error(w, "unexpected request", http.StatusNotImplemented)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"value":[{"id":"group-id","displayName":"Engineering","securityEnabled":true,"groupTypes":[]},{"id":"other-id","displayName":"engineering","securityEnabled":true,"groupTypes":[]},{"id":"ops-id","displayName":"ops","securityEnabled":true,"groupTypes":[]},{"id":"staff-id","displayName":"staff","securityEnabled":true,"groupTypes":[]}]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	provider := msentraid.New()
+	provider.SetTokenScopesForGraphAPI([]string{"GroupMember.Read.All"})
+	provider.SetUnixGIDAttribute("extension_gidNumber")
+	result, err := provider.GetGroups(
+		context.Background(),
+		"client-id",
+		"https://issuer.example/tenant/v2.0",
+		&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+		map[string]any{"msgraph_host": server.URL},
+		nil,
+		false,
+	)
+	require.NoError(t, err)
+	require.Empty(t, rec.Failures())
+	require.ErrorContains(t, result.GIDAttributeError, "extension_gidNumber")
+	require.Equal(t, int32(1), selectedAttributeCalls.Load())
+	require.Equal(t, int32(1), fallbackCalls.Load())
+	require.Len(t, result.Groups, 4, "distinct groups with the same name must reach enrichment")
+	for _, group := range result.Groups {
+		require.Nil(t, group.GID)
+	}
+
+	cached := func(gid uint32) *uint32 { return &gid }
+	got, err := provider.EnrichUserWithUnixAttributes(
+		context.Background(),
+		info.User{Groups: []info.Group{
+			{Name: "engineering", UGID: "group-id", GID: cached(2001)},
+			{Name: "ops", UGID: "ops-id", GID: cached(2002)},
+			{Name: "staff", UGID: "staff-id", GID: cached(2002)},
+		}},
+		result,
+		"client-id", "https://issuer.example/tenant/v2.0", nil, nil, nil,
+		info.UnixAttributeConfig{GIDAttribute: "extension_gidNumber"},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []info.Group{
+		{Name: "engineering", UGID: "group-id"},
+		{Name: "ops", UGID: "ops-id"},
+		{Name: "staff", UGID: "staff-id"},
+	}, got.Groups, "ambiguous names and conflicting cached GIDs must not be restored")
+}
+
+func TestGetGroupsNormalizesUnixGIDs(t *testing.T) {
+	// The warning capture uses the global logger, so this test must not run in parallel.
+	var warnings []string
+	log.SetLevelHandler(log.WarnLevel, func(_ context.Context, _ log.Level, format string, args ...interface{}) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	t.Cleanup(func() {
+		log.SetLevelHandler(log.WarnLevel, nil)
+	})
+
+	tests := map[string]struct {
+		groupsJSON string
+		wantGroups []info.Group
+	}{
+		"A_name_collision_does_not_hide_a_GID_conflict": {
+			groupsJSON: `{"value":[
+				{"id":"u1","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7},
+				{"id":"u2","displayName":"engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":8},
+				{"id":"u3","displayName":"Ops","securityEnabled":true,"groupTypes":[],"extension_gidNumber":8}
+			]}`,
+			wantGroups: []info.Group{
+				{Name: "engineering", UGID: "u1"},
+				{Name: "ops", UGID: "u3"},
+			},
+		},
+		"Same_group_listed_twice_with_the_same_GID_is_not_a_conflict": {
+			groupsJSON: `{"value":[
+				{"id":"u1","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7},
+				{"id":"u1","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7}
+			]}`,
+			wantGroups: []info.Group{
+				{Name: "engineering", UGID: "u1", GID: new(uint32(7))},
+			},
+		},
+		"Name_collision_without_GID_overlap_keeps_the_first_group_without_GID": {
+			groupsJSON: `{"value":[
+				{"id":"u1","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7},
+				{"id":"u2","displayName":"engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":8}
+			]}`,
+			wantGroups: []info.Group{
+				{Name: "engineering", UGID: "u1"},
+			},
+		},
+		"Three_way_GID_conflict_omits_the_GID_on_all_groups": {
+			groupsJSON: `{"value":[
+				{"id":"u1","displayName":"Engineering","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7},
+				{"id":"u2","displayName":"Ops","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7},
+				{"id":"u3","displayName":"Staff","securityEnabled":true,"groupTypes":[],"extension_gidNumber":7}
+			]}`,
+			wantGroups: []info.Group{
+				{Name: "engineering", UGID: "u1"},
+				{Name: "ops", UGID: "u2"},
+				{Name: "staff", UGID: "u3"},
+			},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			warnings = nil
+			var rec testutils.HandlerRecorder
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/me/transitiveMemberOf/graph.group" {
+					rec.Recordf("unexpected path: %s", r.URL.Path)
+					http.Error(w, "unexpected request", http.StatusNotImplemented)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tc.groupsJSON)
+			}))
+			t.Cleanup(server.Close)
+
+			provider := msentraid.New()
+			provider.SetTokenScopesForGraphAPI([]string{"GroupMember.Read.All"})
+			provider.SetUnixGIDAttribute("extension_gidNumber")
+			result, err := provider.GetGroups(
+				context.Background(),
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+				map[string]any{"msgraph_host": server.URL},
+				nil,
+				false,
+			)
+			require.NoError(t, err)
+			require.Empty(t, rec.Failures())
+			require.NoError(t, result.GIDAttributeError)
+			require.Equal(t, tc.wantGroups, result.Groups)
+
+			if name == "A_name_collision_does_not_hide_a_GID_conflict" {
+				warningText := strings.Join(warnings, "\n")
+				require.Contains(t, warningText, `"engineering" (u2)`)
+				require.Contains(t, warningText, `"ops" (u3)`)
+			}
+		})
+	}
+}
+
+func TestGetGroupsDoesNotFallBackOnNonBadRequestErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("HTTP_%d", status), func(t *testing.T) {
+			t.Parallel()
+
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = fmt.Fprint(w, `{"error":{"code":"Failure","message":"request failed"}}`)
+			}))
+			t.Cleanup(server.Close)
+
+			provider := msentraid.New()
+			provider.SetTokenScopesForGraphAPI([]string{"GroupMember.Read.All"})
+			provider.SetUnixGIDAttribute("extension_gidNumber")
+			result, err := provider.GetGroups(
+				context.Background(),
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+				map[string]any{"msgraph_host": server.URL},
+				nil,
+				false,
+			)
+			require.ErrorContains(t, err, "failed to get user groups")
+			require.NotContains(t, err.Error(), "could not read Unix GID attribute")
+			require.Equal(t, int32(1), calls.Load(), "only an HTTP 400 should trigger the retry without $select")
+			require.Empty(t, result.Groups)
+			require.NoError(t, result.GIDAttributeError)
+		})
+	}
+}
+
+func TestKeepCachedGIDs(t *testing.T) {
+	t.Parallel()
+
+	cachedGID := uint32(2001)
+	freshGID := uint32(3001)
+	tests := map[string]struct {
+		groups []info.Group
+		cached []info.Group
+		want   []info.Group
+	}{
+		"Keeps_cached_GID_of_the_same_group": {
+			groups: []info.Group{{Name: "engineering", UGID: "group-id"}},
+			cached: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+			want:   []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+		},
+		"Fresh_GID_is_not_replaced_by_cached_GID": {
+			groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &freshGID}},
+			cached: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+			want:   []info.Group{{Name: "engineering", UGID: "group-id", GID: &freshGID}},
+		},
+		"First_cached_GID_of_the_same_group_wins": {
+			groups: []info.Group{{Name: "engineering", UGID: "group-id"}},
+			cached: []info.Group{
+				{Name: "engineering", UGID: "group-id"},
+				{Name: "engineering", UGID: "group-id", GID: &cachedGID},
+				{Name: "engineering", UGID: "group-id", GID: &freshGID},
+			},
+			want: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+		},
+		"Local_groups_are_not_matched_by_name": {
+			groups: []info.Group{{Name: "sudo"}},
+			cached: []info.Group{{Name: "sudo", GID: &cachedGID}},
+			want:   []info.Group{{Name: "sudo"}},
+		},
+		"Groups_missing_from_cache_stay_without_GID": {
+			groups: []info.Group{{Name: "ops", UGID: "new-group-id"}},
+			cached: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}},
+			want:   []info.Group{{Name: "ops", UGID: "new-group-id"}},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			msentraid.KeepCachedGIDs(tc.groups, tc.cached)
+			require.Equal(t, tc.want, tc.groups)
+		})
+	}
+}
+
+func TestKeepCachedGIDsThenNormalizeGroupGIDs(t *testing.T) {
+	t.Parallel()
+
+	cached := func(gid uint32) *uint32 { return &gid }
+	groups := []info.Group{
+		{Name: "engineering", UGID: "group-id"},
+		{Name: "engineering", UGID: "other-id"},
+		{Name: "ops", UGID: "ops-id"},
+		{Name: "staff", UGID: "staff-id"},
+	}
+	msentraid.KeepCachedGIDs(groups, []info.Group{
+		{Name: "engineering", UGID: "group-id", GID: cached(2001)},
+		{Name: "ops", UGID: "ops-id", GID: cached(2002)},
+		{Name: "staff", UGID: "staff-id", GID: cached(2002)},
+	})
+	got := msentraid.NormalizeGroupGIDs(groups)
+	require.Equal(t, []info.Group{
+		{Name: "engineering", UGID: "group-id"},
+		{Name: "ops", UGID: "ops-id"},
+		{Name: "staff", UGID: "staff-id"},
+	}, got)
+}
+
+func TestEnrichUserWithUnixAttributesWithoutScpClaim(t *testing.T) {
+	t.Parallel()
+
+	accessToken := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"oid": "user-id"})
+	accessTokenString, err := accessToken.SignedString(testutils.MockKey)
+	require.NoError(t, err)
+
+	t.Run("reads_the_UID_without_the_precheck", func(t *testing.T) {
+		t.Parallel()
+
+		var rec testutils.HandlerRecorder
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/me" {
+				rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+				http.Error(w, "unexpected request", http.StatusNotImplemented)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"extension_uidNumber":3001}`)
+		}))
+		t.Cleanup(server.Close)
+
+		got, err := msentraid.New().EnrichUserWithUnixAttributes(
+			context.Background(),
+			info.NewUser("alice@example.com", "/home/alice", "user-id", "", "Alice", nil),
+			info.GroupFetchResult{},
+			"client-id",
+			"https://issuer.example/tenant/v2.0",
+			&oauth2.Token{AccessToken: accessTokenString},
+			map[string]any{"msgraph_host": server.URL},
+			nil,
+			info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber"},
+		)
+		require.NoError(t, err)
+		require.Empty(t, rec.Failures())
+		require.NotNil(t, got.UID)
+		require.Equal(t, uint32(3001), *got.UID)
+	})
+
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lookup_403_required=%t", required), func(t *testing.T) {
+			t.Parallel()
+
+			var rec testutils.HandlerRecorder
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/me" {
+					rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+					http.Error(w, "unexpected request", http.StatusNotImplemented)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprint(w, `{"error":{"code":"Authorization_RequestDenied","message":"insufficient privileges"}}`)
+			}))
+			t.Cleanup(server.Close)
+
+			cachedUID := uint32(1001)
+			freshGID := uint32(2001)
+			got, err := msentraid.New().EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.User{Name: "alice@example.com", UID: &cachedUID},
+				info.GroupFetchResult{Groups: []info.Group{{Name: "fresh-group", UGID: "fresh-group-id", GID: &freshGID}}},
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: accessTokenString},
+				map[string]any{"msgraph_host": server.URL},
+				nil,
+				info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: required},
+			)
+			require.Empty(t, rec.Failures())
+			if required {
+				require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+				require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+				require.ErrorIs(t, err, info.ErrUnixUIDRequired)
+				require.NotErrorIs(t, err, info.ErrUnixAttributeMissing)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, got.UID)
+			require.Equal(t, uint32(1001), *got.UID)
+			require.Equal(t, []info.Group{{Name: "fresh-group", UGID: "fresh-group-id", GID: &freshGID}}, got.Groups)
+		})
+	}
+}
+
+func TestEnrichUserWithUnixAttributesContextCancellation(t *testing.T) {
+	// The token acquisition override and handler logger are global, so this test must not run in parallel.
+	var warnings []string
+	log.SetLevelHandler(log.WarnLevel, func(_ context.Context, _ log.Level, format string, args ...interface{}) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	t.Cleanup(func() {
+		log.SetLevelHandler(log.WarnLevel, nil)
+	})
+	clearWarnings := func() {
+		warnings = []string{}
+	}
+	checkNoWarning := func(t *testing.T) {
+		t.Helper()
+		require.NotContains(t, strings.Join(warnings, "\n"), "keeping the cached value")
+	}
+
+	t.Run("cancelled_during_token_acquisition", func(t *testing.T) {
+		for _, required := range []bool{false, true} {
+			t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+				clearWarnings()
+				ctx, cancel := context.WithCancel(context.Background())
+				restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+					cancel()
+					return "", context.Canceled
+				})
+				t.Cleanup(restore)
+
+				cachedUID := uint32(1001)
+				got, err := msentraid.New().EnrichUserWithUnixAttributes(
+					ctx,
+					info.User{Name: "alice@example.com", UID: &cachedUID},
+					info.GroupFetchResult{},
+					"client-id",
+					"https://issuer.example/tenant/v2.0",
+					&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+					nil,
+					[]byte("{}"),
+					info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: required},
+				)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, info.User{}, got)
+				checkNoWarning(t)
+				require.False(t, errors.Is(err, info.ErrUnixAttributePartial))
+			})
+		}
+	})
+
+	t.Run("cancelled_during_lookup", func(t *testing.T) {
+		for _, required := range []bool{false, true} {
+			t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+				clearWarnings()
+				ctx, cancel := context.WithCancel(context.Background())
+				var rec testutils.HandlerRecorder
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/me" {
+						rec.Recordf("unexpected Graph request: %s %s", r.Method, r.URL.String())
+						http.Error(w, "unexpected request", http.StatusNotImplemented)
+						return
+					}
+					cancel()
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = fmt.Fprint(w, `{"error":{"code":"InternalServerError","message":"temporary failure"}}`)
+				}))
+				t.Cleanup(server.Close)
+
+				cachedUID := uint32(1001)
+				got, err := msentraid.New().EnrichUserWithUnixAttributes(
+					ctx,
+					info.User{Name: "alice@example.com", UID: &cachedUID},
+					info.GroupFetchResult{},
+					"client-id",
+					"https://issuer.example/tenant/v2.0",
+					&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All User.Read")},
+					map[string]any{"msgraph_host": server.URL},
+					nil,
+					info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: required},
+				)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, info.User{}, got)
+				checkNoWarning(t)
+				require.Empty(t, rec.Failures())
+			})
+		}
+	})
+
+	t.Run("client_timeout_with_live_context_is_an_ordinary_failure", func(t *testing.T) {
+		for _, required := range []bool{false, true} {
+			t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+				clearWarnings()
+				restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+					return "", context.DeadlineExceeded
+				})
+				t.Cleanup(restore)
+
+				cachedUID := uint32(1001)
+				got, err := msentraid.New().EnrichUserWithUnixAttributes(
+					context.Background(),
+					info.User{Name: "alice@example.com", UID: &cachedUID},
+					info.GroupFetchResult{},
+					"client-id",
+					"https://issuer.example/tenant/v2.0",
+					&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+					nil,
+					[]byte("{}"),
+					info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: required},
+				)
+				if required {
+					require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+					require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+					require.ErrorIs(t, err, info.ErrUnixUIDRequired)
+					require.NotErrorIs(t, err, info.ErrUnixAttributeMissing)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotNil(t, got.UID)
+				require.Equal(t, uint32(1001), *got.UID)
+			})
+		}
+	})
+}
+
+func TestEnrichUserWithUnixAttributesRetryWithDeviceAuthError(t *testing.T) {
+	// The token acquisition override is global, so this test must not run in parallel.
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+				return "", himmelblau.ErrDeviceAuthenticationFailed
+			})
+			t.Cleanup(restore)
+
+			cachedUID := uint32(1001)
+			got, err := msentraid.New().EnrichUserWithUnixAttributes(
+				context.Background(),
+				info.User{Name: "alice@example.com", UID: &cachedUID},
+				info.GroupFetchResult{},
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: unixEnrichmentTokenForTests(t, "GroupMember.Read.All")},
+				nil,
+				[]byte("{}"),
+				info.UnixAttributeConfig{UIDAttribute: "extension_uidNumber", UIDRequired: required},
+			)
+			if required {
+				require.ErrorIs(t, err, info.ErrUnixAttributePartial)
+				require.ErrorIs(t, err, info.ErrUnixAttributeRequired)
+				require.ErrorIs(t, err, info.ErrUnixUIDRequired)
+				require.NotErrorIs(t, err, info.ErrUnixAttributeMissing)
+				var retryErr *providerErrors.RetryWithDeviceAuthError
+				require.ErrorAs(t, err, &retryErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, got.UID)
+			require.Equal(t, uint32(1001), *got.UID)
 		})
 	}
 }
@@ -315,7 +1920,7 @@ func TestGetGroupsUsesCurrentTokenWhenAlreadyGraphCapable(t *testing.T) {
 	require.ElementsMatch(t, []info.Group{
 		{Name: "group1", UGID: "id1"},
 		{Name: "group2", UGID: "id2"},
-	}, got)
+	}, got.Groups)
 }
 
 func TestGetGroupsUsesClientCredentialsFallback(t *testing.T) {
@@ -352,7 +1957,7 @@ func TestGetGroupsUsesClientCredentialsFallback(t *testing.T) {
 	require.ElementsMatch(t, []info.Group{
 		{Name: "group1", UGID: "id1"},
 		{Name: "group2", UGID: "id2"},
-	}, got)
+	}, got.Groups)
 }
 
 func TestGetGroupsDeviceRegistrationTokenDoesNotUseClientCredentials(t *testing.T) {
@@ -675,7 +2280,7 @@ func TestGetGroupsRetriesTransientDeviceAuthenticationFailure(t *testing.T) {
 	require.ElementsMatch(t, []info.Group{
 		{Name: "group1", UGID: "id1"},
 		{Name: "group2", UGID: "id2"},
-	}, got)
+	}, got.Groups)
 }
 
 func TestGetGroupsClientCredentialsUsesConfiguredIssuerAndGraphHosts(t *testing.T) {
@@ -746,7 +2351,7 @@ func TestGetGroupsClientCredentialsUsesConfiguredIssuerAndGraphHosts(t *testing.
 	require.ElementsMatch(t, []info.Group{
 		{Name: "group1", UGID: "id1"},
 		{Name: "group2", UGID: "id2"},
-	}, got)
+	}, got.Groups)
 }
 
 func TestIsTokenForDeviceRegistration(t *testing.T) {
@@ -890,6 +2495,261 @@ func maybeRegisterDevice(
 		issuerURL,
 		args.oldData,
 	)
+}
+
+func TestUnixAttributeEnrichmentContract(t *testing.T) {
+	// This test replaces the token acquisition function, so it must not run in parallel.
+	const (
+		uidAttribute = "extension_uidNumber"
+		gidAttribute = "extension_gidNumber"
+	)
+	cachedUID := uint32(1000)
+	cachedGID := uint32(2001)
+
+	type contractOutcome struct {
+		wantErr             bool
+		partial             bool
+		required            bool
+		uidRequired         bool
+		gidRequired         bool
+		missing             bool
+		forDisplay          bool
+		policyDenial        bool
+		deviceDisabled      bool
+		invalidRedirectURI  bool
+		retryWithDeviceAuth bool
+		contextCanceled     bool
+		wantUID             *uint32
+		wantGroups          []info.Group
+		wantEmptyUser       bool
+	}
+
+	userForCase := func(userResponse string, statusCode int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/me" {
+				http.Error(w, "unexpected Graph request", http.StatusNotImplemented)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			_, _ = fmt.Fprint(w, userResponse)
+		}
+	}
+
+	withServer := func(t *testing.T, handler http.HandlerFunc) map[string]any {
+		t.Helper()
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		return map[string]any{"msgraph_host": server.URL}
+	}
+
+	tests := map[string]struct {
+		config        info.UnixAttributeConfig
+		user          info.User
+		groups        info.GroupFetchResult
+		tokenScopes   string
+		userResponse  string
+		userStatus    int
+		registration  []byte
+		acquireErr    error
+		cancelContext bool
+
+		want contractOutcome
+	}{
+		"UID_read": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{"extension_uidNumber":1001}`,
+			userStatus:   http.StatusOK,
+			want:         contractOutcome{wantUID: new(uint32(1001))},
+		},
+		"UID_missing_optional": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{}`,
+			userStatus:   http.StatusOK,
+			want:         contractOutcome{wantUID: nil},
+		},
+		"UID_missing_required": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: true},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{}`,
+			userStatus:   http.StatusOK,
+			want:         contractOutcome{wantErr: true, partial: true, required: true, uidRequired: true, missing: true, wantUID: nil},
+		},
+		"UID_invalid_required": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: true},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{"extension_uidNumber":-1}`,
+			userStatus:   http.StatusOK,
+			want:         contractOutcome{wantErr: true, partial: true, required: true, uidRequired: true, missing: true, wantUID: nil},
+		},
+		"UID_unreadable_optional": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{"error":{"code":"InternalServerError","message":"temporary failure"}}`,
+			userStatus:   http.StatusInternalServerError,
+			want:         contractOutcome{wantUID: &cachedUID},
+		},
+		"UID_unreadable_required": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: true},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All User.Read",
+			userResponse: `{"error":{"code":"InternalServerError","message":"temporary failure"}}`,
+			userStatus:   http.StatusInternalServerError,
+			want:         contractOutcome{wantErr: true, partial: true, required: true, uidRequired: true, wantUID: &cachedUID},
+		},
+		"UID_required_without_UserRead": {
+			config:      info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: true},
+			user:        info.User{UID: &cachedUID},
+			tokenScopes: "GroupMember.Read.All",
+			want:        contractOutcome{wantErr: true, partial: true, required: true, uidRequired: true, forDisplay: true, policyDenial: true, wantUID: &cachedUID},
+		},
+		"GID_read": {
+			config: info.UnixAttributeConfig{GIDAttribute: gidAttribute},
+			groups: info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: new(uint32(2001))}}},
+			want:   contractOutcome{wantGroups: []info.Group{{Name: "engineering", UGID: "group-id", GID: new(uint32(2001))}}},
+		},
+		"GID_missing_optional": {
+			config: info.UnixAttributeConfig{GIDAttribute: gidAttribute},
+			user:   info.User{Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+			groups: info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id"}}},
+			want:   contractOutcome{wantGroups: []info.Group{{Name: "engineering", UGID: "group-id"}}},
+		},
+		"GID_missing_required": {
+			config: info.UnixAttributeConfig{GIDAttribute: gidAttribute, GIDRequired: true},
+			user:   info.User{Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+			groups: info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id"}}},
+			want:   contractOutcome{wantErr: true, partial: true, required: true, gidRequired: true, missing: true, wantGroups: []info.Group{{Name: "engineering", UGID: "group-id"}}},
+		},
+		"GID_unreadable_optional": {
+			config: info.UnixAttributeConfig{GIDAttribute: gidAttribute},
+			user:   info.User{Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+			groups: info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id"}}, GIDAttributeError: errors.New("temporary failure")},
+			want:   contractOutcome{wantGroups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+		},
+		"GID_unreadable_required": {
+			config: info.UnixAttributeConfig{GIDAttribute: gidAttribute, GIDRequired: true},
+			user:   info.User{Groups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+			groups: info.GroupFetchResult{Groups: []info.Group{{Name: "engineering", UGID: "group-id"}}, GIDAttributeError: errors.New("temporary failure")},
+			want:   contractOutcome{wantErr: true, partial: true, required: true, gidRequired: true, wantGroups: []info.Group{{Name: "engineering", UGID: "group-id", GID: &cachedGID}}},
+		},
+		"device_disabled_is_bare": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			tokenScopes:  "GroupMember.Read.All",
+			registration: []byte("{}"),
+			acquireErr:   himmelblau.ErrDeviceDisabled,
+			want:         contractOutcome{wantErr: true, deviceDisabled: true, wantEmptyUser: true},
+		},
+		"invalid_redirect_is_bare_for_display": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			tokenScopes:  "GroupMember.Read.All",
+			registration: []byte("{}"),
+			acquireErr:   himmelblau.ErrInvalidRedirectURI,
+			want:         contractOutcome{wantErr: true, forDisplay: true, invalidRedirectURI: true, wantEmptyUser: true},
+		},
+		"context_cancellation_is_bare": {
+			config:        info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			cancelContext: true,
+			want:          contractOutcome{wantErr: true, contextCanceled: true, wantEmptyUser: true},
+		},
+		"UID_retry_with_device_auth_required": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute, UIDRequired: true},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All",
+			registration: []byte("{}"),
+			acquireErr:   himmelblau.ErrDeviceAuthenticationFailed,
+			want:         contractOutcome{wantErr: true, partial: true, required: true, uidRequired: true, retryWithDeviceAuth: true, wantUID: &cachedUID},
+		},
+		"UID_retry_with_device_auth_optional": {
+			config:       info.UnixAttributeConfig{UIDAttribute: uidAttribute},
+			user:         info.User{UID: &cachedUID},
+			tokenScopes:  "GroupMember.Read.All",
+			registration: []byte("{}"),
+			acquireErr:   himmelblau.ErrDeviceAuthenticationFailed,
+			want:         contractOutcome{wantUID: &cachedUID},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tokenScopes := tc.tokenScopes
+			if tokenScopes == "" {
+				tokenScopes = "GroupMember.Read.All User.Read"
+			}
+			tokenString := unixEnrichmentTokenForTests(t, tokenScopes)
+			var providerMetadata map[string]any
+			if tc.userResponse != "" || tc.userStatus != 0 {
+				userStatus := tc.userStatus
+				if userStatus == 0 {
+					userStatus = http.StatusOK
+				}
+				providerMetadata = withServer(t, userForCase(tc.userResponse, userStatus))
+			}
+			if tc.acquireErr != nil {
+				restore := msentraid.SetAcquireAccessTokenForGraphAPI(func(_ context.Context, _ string, _ string, _ *oauth2.Token, _ himmelblau.DeviceRegistrationData, _ []string) (string, error) {
+					return "", tc.acquireErr
+				})
+				t.Cleanup(restore)
+			}
+			ctx := context.Background()
+			if tc.cancelContext {
+				cancelCtx, cancel := context.WithCancel(context.Background())
+				cancel()
+				ctx = cancelCtx
+			}
+
+			got, err := msentraid.New().EnrichUserWithUnixAttributes(
+				ctx,
+				tc.user,
+				tc.groups,
+				"client-id",
+				"https://issuer.example/tenant/v2.0",
+				&oauth2.Token{AccessToken: tokenString},
+				providerMetadata,
+				tc.registration,
+				tc.config,
+			)
+
+			require.Equal(t, tc.want.wantErr, err != nil)
+			if tc.want.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want.partial, errors.Is(err, info.ErrUnixAttributePartial))
+			require.Equal(t, tc.want.required, errors.Is(err, info.ErrUnixAttributeRequired))
+			require.Equal(t, tc.want.uidRequired, errors.Is(err, info.ErrUnixUIDRequired))
+			require.Equal(t, tc.want.gidRequired, errors.Is(err, info.ErrUnixGIDRequired))
+			require.Equal(t, tc.want.missing, errors.Is(err, info.ErrUnixAttributeMissing))
+			require.Equal(t, tc.want.deviceDisabled, errors.Is(err, providerErrors.ErrDeviceDisabled))
+			require.Equal(t, tc.want.invalidRedirectURI, errors.Is(err, providerErrors.ErrInvalidRedirectURI))
+			require.Equal(t, tc.want.contextCanceled, errors.Is(err, context.Canceled))
+
+			var retryErr *providerErrors.RetryWithDeviceAuthError
+			require.Equal(t, tc.want.retryWithDeviceAuth, errors.As(err, &retryErr))
+			var displayErr *providerErrors.ForDisplayError
+			require.Equal(t, tc.want.forDisplay, errors.As(err, &displayErr))
+			if tc.want.forDisplay {
+				require.Equal(t, tc.want.policyDenial, displayErr.PolicyDenial)
+			}
+
+			if tc.want.wantEmptyUser {
+				require.Equal(t, info.User{}, got)
+			}
+			if !tc.want.wantEmptyUser {
+				require.Equal(t, tc.want.wantUID, got.UID)
+				if tc.want.wantGroups != nil || len(tc.groups.Groups) > 0 {
+					require.Equal(t, tc.want.wantGroups, got.Groups)
+				}
+			}
+		})
+	}
 }
 
 func TestIsTokenExpiredError(t *testing.T) {
