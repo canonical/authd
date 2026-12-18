@@ -22,6 +22,10 @@ ${SUITE_OUTPUT_DIR}            ${OUTPUT_DIR}/${SUITE_NAME.rsplit('.')[-1]}
 ${YARF_IMAGE_DIR}              ${SUITE_OUTPUT_DIR}/screenshots
 ${OCR_CONFIDENCE_THRESHOLD}    92
 ${OCR_SIMILARITY_THRESHOLD}    92
+# The archive mirrors can drop a package version that the VM's APT indexes
+# still list, which makes the download fail with a 404. Refresh the indexes
+# and upgrade once more. A second failure is reported as usual.
+${FULL_UPGRADE_COMMAND}        if ! apt-get full-upgrade -y; then apt-get update --error-on=any; apt-get full-upgrade -y; fi
 
 
 *** Keywords ***
@@ -312,13 +316,13 @@ Update Authd
         ...    timeout=120
         Configure Local Authd Policy
         Verify Local Authd
-        SSH.Execute    apt-get full-upgrade -y    timeout=600
+        SSH.Execute    ${FULL_UPGRADE_COMMAND}    timeout=600
         Verify Local Authd
         RETURN    ${transaction_output}
     END
 
     ${transaction_output} =    Run Command With Authd State
-    ...    apt-get full-upgrade -y; apt-get install -y --allow-downgrades authd
+    ...    ${FULL_UPGRADE_COMMAND}; apt-get install -y --allow-downgrades authd
     ...    timeout=720
     Verify Authd Source    ${authd_candidate_sources}
     RETURN    ${transaction_output}
