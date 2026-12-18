@@ -32,7 +32,8 @@ func TestGdmModelStoppedCommandsDoNotSend(t *testing.T) {
 	// stopConversations() has returned.
 	requestCmd := m.requestUICapabilities()
 	pollCmd := m.pollGdm()
-	stageCmd := m.changeStage(proto.Stage_challenge)
+	stageCmd := m.changeStage(proto.Stage_challenge, "", 0)
+	modeStageCmd := m.changeStage(proto.Stage_authModeSelection, "session", 1)
 	eventCmd := m.emitEvent(nil)
 
 	state.stopAndWait()
@@ -40,6 +41,7 @@ func TestGdmModelStoppedCommandsDoNotSend(t *testing.T) {
 	require.Nil(t, requestCmd())
 	require.Nil(t, pollCmd())
 	require.Nil(t, stageCmd())
+	require.Nil(t, modeStageCmd())
 	require.Nil(t, eventCmd())
 	require.Zero(t, calls.Load(), "stopped model started a GDM conversation")
 }

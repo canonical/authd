@@ -2003,18 +2003,22 @@ func TestGdmModel(t *testing.T) {
 						gdm_test.SelectBrokerEvent(firstBrokerInfo.Id),
 					},
 				},
-				gdmTestWaitForStage{stage: proto.Stage_authModeSelection},
 			},
 			wantSelectedBroker: firstBrokerInfo.Id,
 			wantGdmRequests: []gdm.RequestType{
 				gdm.RequestType_uiLayoutCapabilities,
 				gdm.RequestType_changeStage, // -> broker Selection
-				gdm.RequestType_changeStage, // -> authMode Selection
 			},
 			wantGdmEvents: []gdm.EventType{
 				gdm.EventType_userSelected,
 				gdm.EventType_brokersReceived,
 				gdm.EventType_brokerSelected,
+			},
+			wantNoGdmEvents: []gdm.EventType{
+				gdm.EventType_authModesReceived,
+				gdm.EventType_authModeSelected,
+				gdm.EventType_uiLayoutReceived,
+				gdm.EventType_startAuthentication,
 			},
 			wantStage: gdmTestIgnoreStage,
 			wantPAMReturnValue: pamError{
