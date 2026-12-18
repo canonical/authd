@@ -37,8 +37,9 @@ type authModesReceived struct {
 
 // authModeSelected is the internal event signalling that the an authentication mode has been selected.
 type authModeSelected struct {
-	id      string
-	fromGDM bool
+	id                  string
+	fromGDM             bool
+	selectionGeneration uint64
 }
 
 // selectAuthMode selects current authentication mode.
@@ -50,11 +51,12 @@ func selectAuthMode(id string) tea.Cmd {
 	}
 }
 
-func selectGdmAuthMode(id string) tea.Cmd {
+func selectGdmAuthMode(id string, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		return authModeSelected{
-			id:      id,
-			fromGDM: true,
+			id:                  id,
+			fromGDM:             true,
+			selectionGeneration: generation,
 		}
 	}
 }
@@ -207,7 +209,9 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 			log.Infof(context.TODO(), "authentication mode %q is not part of currently available authentication mode", msg.id)
 			return m, nil
 		}
-		m.currentAuthModeSelectedID = msg.id
+		if m.clientType != Gdm {
+			m.currentAuthModeSelectedID = msg.id
+		}
 
 		// Select correct line to ensure model is synchronised
 		for i, a := range m.Items() {
@@ -219,8 +223,9 @@ func (m authModeSelectionModel) Update(msg tea.Msg) (authModeSelectionModel, tea
 		}
 
 		return m, sendEvent(AuthModeSelected{
-			ID:      msg.id,
-			fromGDM: msg.fromGDM,
+			ID:                  msg.id,
+			fromGDM:             msg.fromGDM,
+			selectionGeneration: msg.selectionGeneration,
 		})
 	}
 
