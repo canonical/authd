@@ -2518,11 +2518,9 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 	}
 
 	// A passwordless login has no Entra password to cache for offline
-	// authentication. When the user has no local password yet, chain into the
-	// newpassword step (like the device-auth flow does) so offline logins
-	// keep working; an existing local password stays valid, so returning
-	// users are not asked to redefine one on every login.
-	if session.entraAuthPasswordHash == "" && !passwordFileExists(*session) {
+	// authentication. Always chain into the newpassword step (like the
+	// device-auth flow does) so users can set or reset their local password.
+	if session.entraAuthPasswordHash == "" {
 		session.authInfo = authInfo
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
@@ -2535,19 +2533,15 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 
 	// Store the pre-computed password hash for offline authentication. This runs
 	// after finishAuth so that a denial there cannot leave a password file on
-	// disk without a cached token (token-then-password matches the ordering of
-	// the device-auth flow).
-	if session.entraAuthPasswordHash != "" {
-		if hashErr := password.StoreHashedPassword(session.entraAuthPasswordHash, session.passwordPath); hashErr != nil {
-			log.Errorf(context.Background(), "Failed to store password hash: %v", hashErr)
-			return AuthDenied, unexpectedErrMsg("failed to store password")
-		}
-		session.entraAuthPasswordHash = ""
+	// disk without a cached token.
+	if hashErr := password.StoreHashedPassword(session.entraAuthPasswordHash, session.passwordPath); hashErr != nil {
+		log.Errorf(context.Background(), "Failed to store password hash: %v", hashErr)
+		return AuthDenied, unexpectedErrMsg("failed to store password")
+	}
 
-		if msg, ok := data.(userInfoMessage); ok {
-			msg.Message = cachedPasswordMessage
-			data = msg
-		}
+	if msg, ok := data.(userInfoMessage); ok {
+		msg.Message = cachedPasswordMessage
+		data = msg
 	}
 
 	return access, data
