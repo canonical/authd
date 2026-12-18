@@ -1,0 +1,15 @@
+{# Project status banner: shows a warning on the "edge" docs build, linking
+   to the "stable" build of the same page. See conf.py, where "version" is
+   set to the READTHEDOCS_VERSION environment variable (e.g. "edge-docs"
+   or "stable-docs") and used to add the "edge" or "stable" Sphinx tag. #}
+{% set clean_pagename = pagename | replace('/index', '') | replace('index', '') %}
+<div class="sb-announcement">
+  {% if version == "edge-docs" %}
+  <div class="version-warning">
+    <p class="version-warning-content">
+      This is the <strong>edge</strong> version. Some features may not be available in the stable release.
+      Read the <a href="https://ubuntu.com/docs/authd/stable-docs/{{ clean_pagename }}"><strong>stable</strong></a> version of the documentation.
+    </p>
+  </div>
+  {% endif %}
+</div>
