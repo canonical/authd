@@ -60,6 +60,10 @@ func TestFormatErrorMessage(t *testing.T) {
 			inputError:  status.Error(codes.Canceled, "Canceled error"),
 			wantMessage: "rpc error: code = Canceled desc = Canceled error",
 		},
+		"Code_NotFound_is_left_untouched": {
+			inputError:  status.Error(codes.NotFound, "Unknown user"),
+			wantMessage: "rpc error: code = NotFound desc = Unknown user",
+		},
 
 		"Parse_code_Unavailable": {
 			inputError:  status.Error(codes.Unavailable, "Unavailable error"),

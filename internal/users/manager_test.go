@@ -680,6 +680,331 @@ func TestUpdateUser(t *testing.T) {
 	}
 }
 
+func TestNewShortUnixAccount(t *testing.T) {
+	const short = "authd-short-account"
+	const full = short + "@example.com"
+	for _, tc := range []struct {
+		title string
+		name  string
+		dir   string
+		want  string
+	}{
+		{title: "broker default home", name: full, dir: "Authd-Short-Account@Example.com", want: short},
+		{title: "explicit home", name: full, dir: "custom", want: short},
+		{title: "explicit Unix name", name: short + "-custom@example.com", dir: full, want: short + "-custom@example.com"},
+		{title: "unsafe local part", name: ".@example.com", dir: "custom", want: ".@example.com"},
+		{title: "empty local part", name: "@example.com", dir: "custom", want: "@example.com"},
+		{title: "local part exceeds NAME_MAX", name: strings.Repeat("a", 256) + "@example.com", dir: "custom", want: strings.Repeat("a", 256) + "@example.com"},
+		{title: "system user", name: "root@example.com", dir: "Root@Example.com", want: "root@example.com"},
+		{title: "local group", name: full, dir: full, want: full},
+		{title: "authd group name", name: full, dir: full, want: full},
+		{title: "authd group UGID", name: full, dir: full, want: full},
+		{title: "active login alias", name: full, dir: full, want: full},
+		{title: "active pre-auth login", name: full, dir: full, want: full},
+		{title: "group in broker reply", name: full, dir: full, want: full},
+		{title: "home directory used by another authd user", name: full, dir: full, want: full},
+		{title: "other user home contains proposed short home", name: full, dir: full, want: full},
+		{title: "other user home is nested under proposed short home", name: full, dir: full, want: full},
+		{title: "root system home does not block short name", name: full, dir: full, want: short},
+		{title: "uncreated home under symlinked parents", name: full, dir: full, want: full},
+		{title: "different uncreated homes under symlinked parents", name: full, dir: full, want: short},
+		{title: "orphaned home directory on disk", name: full, dir: full, want: full},
+		{title: "symlink at home directory on disk", name: full, dir: full, want: full},
+		{title: "dangling symlink at home directory on disk", name: full, dir: full, want: full},
+		{title: "other user home is dangling symlink to short home", name: full, dir: full, want: full},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			var reserved uint32
+			var other *db.UserRow
+			var group *db.GroupRow
+			parent := filepath.Join(t.TempDir(), full)
+			info := types.UserInfo{
+				Name: tc.name, Dir: filepath.Join(parent, tc.dir), BrokerID: "broker", ProviderID: "subject",
+			}
+			if tc.title == "explicit Unix name" {
+				info.ProviderUsername = full
+			}
+			wantHome := info.Dir
+			if tc.title == "broker default home" || tc.title == "root system home does not block short name" {
+				wantHome = filepath.Join(parent, short)
+			}
+			if tc.title == "local group" {
+				groupFile := filepath.Join(t.TempDir(), "group")
+				require.NoError(t, os.WriteFile(groupFile, []byte(short+":x:45678:\n"), 0600))
+				localgroupstestutils.SetupGroupMock(t, groupFile)
+			}
+
+			m := newManagerForShortNameTests(t, t.TempDir(), true)
+			database := userstestutils.DBManager(m)
+			switch tc.title {
+			case "authd group name", "authd group UGID", "active login alias":
+				row := db.NewUserRow("another-account", 44411, 44411, "", "", "", "broker", "other-subject", "another@example.com")
+				g := db.NewGroupRow(row.Name, row.GID, row.Name)
+				switch tc.title {
+				case "authd group name":
+					g.Name = short
+				case "authd group UGID":
+					g.UGID = short
+				case "active login alias":
+					row.ProviderUsername = short
+				}
+				require.NoError(t, database.UpdateUserEntry(row, []db.GroupRow{g}, nil))
+				other, group = &row, &g
+			case "active pre-auth login":
+				var err error
+				reserved, err = m.RegisterUserPreAuth(short)
+				require.NoError(t, err)
+			case "group in broker reply":
+				info.Groups = []types.GroupInfo{{Name: short, UGID: "remote-group"}}
+			case "home directory used by another authd user", "uncreated home under symlinked parents", "different uncreated homes under symlinked parents":
+				assigned := filepath.Join(parent, short)
+				if tc.title != "home directory used by another authd user" {
+					realHome := t.TempDir()
+					otherParent := filepath.Join(t.TempDir(), "other")
+					require.NoError(t, os.Symlink(realHome, parent))
+					require.NoError(t, os.Symlink(realHome, otherParent))
+					assigned = filepath.Join(otherParent, "missing", short)
+					subdir := "missing"
+					if tc.want == short {
+						subdir = "different"
+					}
+					info.Dir = filepath.Join(parent, subdir, full)
+					wantHome = filepath.Join(parent, subdir, tc.want)
+				}
+				row := db.NewUserRow("renamed-owner", 44412, 44412, "", assigned, "", "broker", "other-subject", "other@example.com")
+				g := db.NewGroupRow(row.Name, row.GID, row.Name)
+				require.NoError(t, database.UpdateUserEntry(row, []db.GroupRow{g}, nil))
+				other, group = &row, &g
+			case "orphaned home directory on disk":
+				require.NoError(t, os.MkdirAll(filepath.Join(parent, short), 0700))
+			case "symlink at home directory on disk":
+				require.NoError(t, os.MkdirAll(parent, 0700))
+				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(parent, short)))
+			case "dangling symlink at home directory on disk":
+				require.NoError(t, os.MkdirAll(parent, 0700))
+				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(parent, short)))
+			case "other user home is dangling symlink to short home":
+				require.NoError(t, os.MkdirAll(parent, 0700))
+				danglingHome := filepath.Join(parent, "bob-home")
+				require.NoError(t, os.Symlink(filepath.Join(parent, short), danglingHome))
+				row := db.NewUserRow("bob", 44413, 44413, "", danglingHome, "", "broker", "other-subject", "bob@example.com")
+				g := db.NewGroupRow(row.Name, row.GID, row.Name)
+				require.NoError(t, database.UpdateUserEntry(row, []db.GroupRow{g}, nil))
+				other, group = &row, &g
+			case "other user home contains proposed short home", "other user home is nested under proposed short home", "root system home does not block short name":
+				assigned := parent
+				switch tc.title {
+				case "other user home is nested under proposed short home":
+					assigned = filepath.Join(parent, short, "sub")
+				case "root system home does not block short name":
+					assigned = string(os.PathSeparator)
+				}
+				row := db.NewUserRow("overlap-owner", 44414, 44414, "", assigned, "", "broker", "other-subject", "overlap@example.com")
+				g := db.NewGroupRow(row.Name, row.GID, row.Name)
+				require.NoError(t, database.UpdateUserEntry(row, []db.GroupRow{g}, nil))
+				other, group = &row, &g
+			}
+
+			updated, err := m.UpdateAuthenticatedUser(info)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, updated.Name)
+			require.Equal(t, wantHome, updated.Dir)
+
+			alias := info.ProviderUsername
+			if alias == "" {
+				alias = info.Name
+			}
+			stored, err := m.UserByLoginName(alias)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, stored.Name)
+			require.Equal(t, wantHome, stored.Dir)
+			require.Equal(t, stored.UID, stored.GID)
+			privateGroup, err := m.GroupByID(stored.GID)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, privateGroup.Name)
+
+			if other != nil {
+				got, err := database.UserByID(other.UID)
+				require.NoError(t, err)
+				require.Equal(t, *other, got)
+				gotGroup, err := database.GroupByID(group.GID)
+				require.NoError(t, err)
+				require.Equal(t, *group, gotGroup)
+			}
+			if reserved != 0 {
+				require.NotEqual(t, reserved, stored.UID)
+				entry, err := m.UserByID(reserved)
+				require.NoError(t, err)
+				require.Equal(t, short, entry.Gecos, "the unrelated reservation must remain pending")
+			}
+		})
+	}
+}
+
+func TestShortNameCollisionResolvesSymlinkDotsInOrder(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	srv := filepath.Join(root, "srv")
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "branch"), 0700))
+	require.NoError(t, os.MkdirAll(srv, 0700))
+	require.NoError(t, os.Symlink("../srv/link/../alice", filepath.Join(home, "bob")))
+	require.NoError(t, os.Symlink(filepath.Join(home, "branch"), filepath.Join(srv, "link")))
+
+	bobHome := filepath.Join(home, "bob")
+	require.Equal(t, filepath.Join(home, "alice"), users.ResolvePathForComparison(bobHome))
+	require.NotEqual(t, filepath.Join(srv, "alice"), users.ResolvePathForComparison(bobHome))
+
+	loop := filepath.Join(home, "loop")
+	require.NoError(t, os.Symlink("loop", loop))
+	require.Equal(t, loop, users.ResolvePathForComparison(loop))
+
+	m := newManagerForShortNameTests(t, t.TempDir(), true)
+	_, err := m.UpdateAuthenticatedUser(types.UserInfo{
+		Name: "bob", Dir: bobHome, BrokerID: "broker", ProviderID: "bob-provider",
+	})
+	require.NoError(t, err)
+	const alice = "alice@example.com"
+	updated, err := m.UpdateAuthenticatedUser(types.UserInfo{
+		Name: alice, Dir: filepath.Join(home, alice), BrokerID: "broker", ProviderID: "alice-provider",
+	})
+	require.NoError(t, err)
+	require.Equal(t, alice, updated.Name, "the symlinked Bob home must force Alice to keep her full name")
+	require.Equal(t, filepath.Join(home, alice), updated.Dir)
+}
+
+func TestShortNamesPreAuthKeepsFullLoginUID(t *testing.T) {
+	const short = "authd-short-preauth"
+	first, second := short+"@example.com", short+"@other.example.com"
+	m := newManagerForShortNameTests(t, t.TempDir(), true)
+	parent := t.TempDir()
+	precheck := func(name string) types.UserEntry {
+		t.Helper()
+		dir := filepath.Join(parent, name)
+		entry, err := m.RegisterUserPreAuthEntry(name, types.UserEntry{Name: name, Dir: dir})
+		require.NoError(t, err)
+		require.Equal(t, name, entry.Name)
+		require.Equal(t, dir, entry.Dir)
+		return entry
+	}
+	firstEntry, secondEntry := precheck(first), precheck(second)
+	require.NotEqual(t, firstEntry.UID, secondEntry.UID)
+	for _, tc := range []struct {
+		entry types.UserEntry
+		name  string
+	}{
+		{firstEntry, short},
+		{secondEntry, second},
+	} {
+		got, err := m.UpdateAuthenticatedUser(types.UserInfo{
+			Name: tc.entry.Name, Dir: tc.entry.Dir, BrokerID: "broker", ProviderID: tc.entry.Name,
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.name, got.Name)
+		require.Equal(t, tc.entry.UID, got.UID)
+		stored, err := m.UserByID(tc.entry.UID)
+		require.NoError(t, err)
+		require.Equal(t, tc.name, stored.Name)
+		require.Equal(t, tc.entry.GID, stored.GID)
+		require.Equal(t, filepath.Join(parent, tc.name), stored.Dir)
+	}
+}
+
+func TestShortNameRepeatLoginSkipsUnnecessaryWriteAndKeepsHome(t *testing.T) {
+	const short = "authd-short-repeat"
+	const full = short + "@example.com"
+	parent := t.TempDir()
+	shortHome := filepath.Join(parent, short)
+	brokerHome := filepath.Join(parent, full)
+
+	m := newManagerForShortNameTests(t, t.TempDir(), true)
+	info := types.UserInfo{
+		Name: full, Dir: brokerHome, Shell: "/bin/bash", Gecos: "Initial",
+		BrokerID: "broker", ProviderID: "subject",
+	}
+	created, err := m.UpdateAuthenticatedUser(info)
+	require.NoError(t, err)
+	require.Equal(t, short, created.Name)
+	require.Equal(t, shortHome, created.Dir)
+
+	// An unchanged repeat login must treat the profile as up to date (no write).
+	sawUpToDate := false
+	onUpdateDebugMessage(t, "User %q in database is up to date with current user info", func() {
+		sawUpToDate = true
+	})
+	repeat, err := m.UpdateAuthenticatedUser(types.UserInfo{
+		Name: short, ProviderUsername: full, Dir: brokerHome, Shell: "/bin/sh", Gecos: "Initial",
+		BrokerID: "broker", ProviderID: "subject",
+	})
+	require.NoError(t, err)
+	require.True(t, sawUpToDate, "repeat login with unchanged profile must not rewrite the account")
+	require.Equal(t, shortHome, repeat.Dir)
+	require.Equal(t, "/bin/bash", repeat.Shell)
+
+	// When another field changes, the updated UserInfo must still carry the stored home and shell.
+	updated, err := m.UpdateAuthenticatedUser(types.UserInfo{
+		Name: short, ProviderUsername: full, Dir: brokerHome, Shell: "/bin/sh", Gecos: "Changed",
+		BrokerID: "broker", ProviderID: "subject",
+	})
+	require.NoError(t, err)
+	require.Equal(t, shortHome, updated.Dir)
+	require.Equal(t, "/bin/bash", updated.Shell)
+	require.Equal(t, "Changed", updated.Gecos)
+}
+
+func TestShortNamesConfigToggleKeepsUnixAccount(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initially_enabled=%t", enabled), func(t *testing.T) {
+			dbDir := t.TempDir()
+			m := newManagerForShortNameTests(t, dbDir, enabled)
+			const short = "authd-short-toggle"
+			const full = short + "@example.com"
+			info := types.UserInfo{
+				Name: full, Dir: filepath.Join(t.TempDir(), full), BrokerID: "broker", ProviderID: "subject",
+			}
+			_, err := m.UpdateAuthenticatedUser(info)
+			require.NoError(t, err)
+			name := full
+			if enabled {
+				name = short
+			}
+			const customGID = 48889
+			_, err = userstestutils.DBManager(m).SetGroupID(name, customGID)
+			require.NoError(t, err)
+			before, err := m.UserByName(name)
+			require.NoError(t, err)
+			require.NoError(t, m.Stop())
+
+			m = newManagerForShortNameTests(t, dbDir, !enabled)
+			info.Name = "new-provider-name@example.com"
+			info.ProviderUsername = info.Name
+			info.Dir = filepath.Join(filepath.Dir(info.Dir), info.Name)
+			updated, err := m.UpdateAuthenticatedUser(info)
+			require.NoError(t, err)
+			require.Equal(t, name, updated.Name)
+			after, err := m.UserByLoginName(info.ProviderUsername)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "the Unix name, UID, GID and home must stay unchanged")
+			g, err := m.GroupByName(info.ProviderUsername)
+			require.NoError(t, err)
+			require.Equal(t, name, g.Name)
+			require.Equal(t, uint32(customGID), g.GID)
+		})
+	}
+}
+
+func newManagerForShortNameTests(t *testing.T, dbDir string, enabled bool) *users.Manager {
+	t.Helper()
+
+	cfg := users.DefaultConfig
+	cfg.UseShortUsernames = enabled
+	m, err := users.NewManager(cfg, dbDir, users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Stop() })
+	return m
+}
+
 func TestUpdateUserUsesProviderUsernamePreAuthUID(t *testing.T) {
 	t.Parallel()
 
@@ -2331,6 +2656,23 @@ func TestUserByIDAndName(t *testing.T) {
 
 			golden.CheckOrUpdateYAML(t, user)
 		})
+	}
+}
+
+func TestGroupByNameCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	m := newManagerForTests(t, t.TempDir())
+	const name = "case-group-owner"
+	const alias = "case.group.owner@example.com"
+	require.NoError(t, m.UpdateUser(types.UserInfo{
+		Name: name, ProviderUsername: alias, BrokerID: "broker-id", ProviderID: "subject",
+	}))
+
+	for _, lookup := range []string{name, strings.ToUpper(name), alias, strings.ToUpper(alias)} {
+		group, err := m.GroupByName(lookup)
+		require.NoError(t, err, "GroupByName(%q)", lookup)
+		require.Equal(t, name, group.Name)
 	}
 }
 

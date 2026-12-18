@@ -129,6 +129,7 @@ func WithUserDBLock(args ...Option) (userDB *UserDBLocked, unlock func() error, 
 
 		log.Debug(context.Background(), "Unlocking local entries")
 		userDB.userEntries = nil
+		userDB.localUserEntries = nil
 		userDB.localGroupEntries = nil
 		userDB.groupEntries = nil
 

@@ -3,6 +3,7 @@ package main_test
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 	localgroupstestutils "github.com/canonical/authd/internal/users/localentries/testutils"
 	"github.com/canonical/authd/pam/internal/adapter"
 	"github.com/canonical/authd/pam/internal/pam_test"
+	"github.com/msteinert/pam/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +78,71 @@ func (ctx *nativePtyTestContext) run(t *testing.T, spec nativePtySessionSpec, te
 		test(t, c)
 	}
 	ctx.waitForExitAndCapture(t, c, spec.expectedExitCode)
+}
+
+func TestPAMLoginWithShortUsernames(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping test in short mode.")
+	}
+
+	clientPath := t.TempDir()
+	cliEnv := preparePamRunnerTest(t, clientPath)
+
+	for _, tc := range []struct {
+		name           string
+		clientType     adapter.PamClientType
+		selectBroker   func(*testing.T, *ptytest.Console)
+		submitPassword func(*testing.T, *ptytest.Console, string)
+	}{
+		{"cli", adapter.InteractiveTerminal, cliSelectBroker, cliSendPassword},
+		{"native", adapter.Native, nativeSelectBroker, func(t *testing.T, c *ptytest.Console, password string) {
+			t.Helper()
+			c.SendLine(t, password)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			groupFile := filepath.Join(t.TempDir(), "groups")
+			require.NoError(t, os.WriteFile(groupFile, nil, 0o600))
+			socketPath := runAuthd(t, testutils.WithCurrentUserAsRoot, testutils.WithShortUsernames(),
+				testutils.WithGroupFile(groupFile), testutils.WithGroupFileOutput(groupFile))
+
+			fullName := testUserName(t, "short")
+			shortName, _, _ := strings.Cut(fullName, "@")
+			start := func(username string) *ptytest.Console {
+				return startPAMRunner(t, clientPath, socketPath, pam_test.RunnerActionLogin, cliEnv,
+					clientOptions{PamUser: username, ClientType: &tc.clientType})
+			}
+
+			c := start(shortName)
+			tc.selectBroker(t, c)
+			c.RequireSuccessfulExit(t)
+			output := ptySanitizeOutput(t, c.RawOutput())
+			result := pam_test.RunnerResultActionAuthenticate
+			require.Contains(t, output, result.MessageWithError(shortName, pam.ErrUserUnknown))
+			require.Contains(t, output, "log in with the full username, including the domain")
+
+			require.NotContains(t, c.Output(), "Gimme your password")
+
+			c = start("root")
+			c.RequireSuccessfulExit(t)
+			require.Contains(t, ptySanitizeOutput(t, c.RawOutput()), result.MessageWithError("root", pam.ErrIgnore))
+
+			for i, loginName := range []string{fullName, shortName, fullName} {
+				c := start(loginName)
+				if i == 0 {
+					tc.selectBroker(t, c)
+				}
+				c.WaitFor(t, `Gimme your password`)
+				tc.submitPassword(t, c, "goodpass")
+				c.RequireSuccessfulExit(t)
+				require.Contains(t, ptySanitizeOutput(t, c.RawOutput()), result.MessageWithError(shortName, nil),
+					"login as %q must set PAM_USER to the Unix name", loginName)
+			}
+		})
+	}
 }
 
 func TestNativeAuthenticate(t *testing.T) {

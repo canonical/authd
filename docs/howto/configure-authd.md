@@ -646,7 +646,42 @@ It can be modified by changing the value of `LOGIN_TIMEOUT` in `/etc/login.defs`
 
 The authd service is configured in `/etc/authd/authd.yaml`.
 
-This provides configuration options for logging verbosity and UID/GID ranges.
+(ref::config-short-usernames)=
+### Use short Unix names for new users
+
+Set `use_short_usernames` to `true` in `/etc/authd/authd.yaml` and restart
+`authd.service` to omit the domain from new Unix usernames. For example, a user
+who first signs in as `alice@example.com` gets the Unix name `alice` and, with
+the default broker settings, the home directory `/home/alice`. If the home
+directory reported by the broker ends with the full provider username, authd
+shortens that final path segment too: `/home/alice@example.com` becomes
+`/home/alice`, and `/data/users/alice@example.com` becomes `/data/users/alice`.
+
+The first login needs the full provider name (`user@domain`). For a remote
+broker, a first-time login without `@` is rejected before authd contacts the
+broker, so do not enable this option for brokers that issue domainless
+usernames. After that, both names resolve to the same account. If the short
+name is taken by another user, login alias, or group, or if the proposed
+short home directory is already assigned or exists on disk, authd uses the
+full name for the new account instead.
+
+If the first authentication is over SSH, finish enrollment with the full
+provider name, then connect again with the short Unix name. OpenSSH looks up
+the account before authentication, so the first connection cannot use the
+new name and home directory. On Ubuntu 24.04, continue using the Unix name for
+SSH. See [User management](explanation::user-management)
+for the OpenSSH version required to use an already known alias on Ubuntu 26.04.
+
+If `/etc/ssh/sshd_config` or `/etc/ssh/sshd_config.d/` uses `Match User`
+patterns such as `Match User *@example.com` for `KbdInteractiveAuthentication`
+or `PubkeyAuthentication`, update those rules before enabling short names.
+Short usernames do not contain `@`, so domain-only patterns will neither
+enable PAM keyboard-interactive login nor enforce SSH key restrictions for
+them.
+
+Changing this setting does not rename existing accounts or move their home
+directories. To keep short names working, do not downgrade past support for
+[provider login aliases](explanation::user-management).
 
 (ref::config-pwquality)=
 ## Configure password quality
