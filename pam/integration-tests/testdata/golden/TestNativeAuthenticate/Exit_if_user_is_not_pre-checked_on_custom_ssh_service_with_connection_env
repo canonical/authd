@@ -1,5 +1,0 @@
-auth=incomplete
-PAM Authenticate()
-  User: "user-integration-native-exit-if-user-is-not-pre-checked-on-custom-ssh-service-with-connection-env@example.com"
-  Result: error: PAM exit code: 25
-    The return value should be ignored by PAM dispatch

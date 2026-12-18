@@ -20,21 +20,23 @@ import (
 // ErrSessionNotOwned is returned when a session is used by a connection that did not create it.
 var ErrSessionNotOwned = errors.New("session is not owned by the caller")
 
-// Manager is the object that manages the available brokers and the session->broker and user->broker relationships.
+// Manager is the object that manages the available brokers and the session->broker relationships.
 type Manager struct {
 	brokers      map[string]*Broker
 	brokersOrder []string
 
-	usersToBroker   map[string]*Broker
-	usersToBrokerMu sync.RWMutex
-
 	transactionsToBroker   map[string]*Broker
-	sessionsToUsername     map[string]string
+	sessionsToUsernames    map[string]sessionUsernames
 	sessionsToServiceName  map[string]string
 	sessionsToConnection   map[string]string
 	transactionsToBrokerMu sync.RWMutex
 
 	cleanup func()
+}
+
+type sessionUsernames struct {
+	account string
+	login   string
 }
 
 // NewManager creates a new broker manager object.
@@ -116,9 +118,8 @@ func NewManager(ctx context.Context, brokersConfPath string, configuredBrokers [
 		brokers:      brokers,
 		brokersOrder: brokersOrder,
 
-		usersToBroker:         make(map[string]*Broker),
 		transactionsToBroker:  make(map[string]*Broker),
-		sessionsToUsername:    make(map[string]string),
+		sessionsToUsernames:   make(map[string]sessionUsernames),
 		sessionsToServiceName: make(map[string]string),
 		sessionsToConnection:  make(map[string]string),
 
@@ -132,26 +133,6 @@ func (m *Manager) AvailableBrokers() (r []*Broker) {
 		r = append(r, m.brokers[id])
 	}
 	return r
-}
-
-// SetBroker memorizes which broker was used for which user.
-func (m *Manager) SetBroker(brokerID, username string) error {
-	broker, err := m.BrokerFromID(brokerID)
-	if err != nil {
-		return fmt.Errorf("invalid broker: %v", err)
-	}
-
-	m.usersToBrokerMu.Lock()
-	defer m.usersToBrokerMu.Unlock()
-	m.usersToBroker[username] = broker
-	return nil
-}
-
-// BrokerForUser returns any previously selected broker for a given user, if any.
-func (m *Manager) BrokerForUser(username string) (broker *Broker) {
-	m.usersToBrokerMu.RLock()
-	defer m.usersToBrokerMu.RUnlock()
-	return m.usersToBroker[username]
 }
 
 // BrokerFromSessionID returns broker currently in use for a given transaction sessionID.
@@ -176,25 +157,29 @@ func sessionNotFoundError(sessionID string) error {
 	return fmt.Errorf("no broker found for session %q", sessionID)
 }
 
-// NewSession create a new session for the broker and store the sessionID on the manager.
-// The connectionID identifies the client connection that requested the session.
-func (m *Manager) NewSession(brokerID, username, lang, mode, providerID, serviceName, connectionID string) (sessionID string, encryptionKey string, err error) {
+// NewSession starts a broker session and associates it with the requesting connection.
+// unixUsername is empty unless authd has already selected a Unix account.
+func (m *Manager) NewSession(brokerID, loginName, providerUsername, unixUsername, lang, mode, providerID, serviceName, connectionID string) (sessionID string, encryptionKey string, err error) {
 	broker, err := m.BrokerFromID(brokerID)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid broker: %v", err)
 	}
 
-	sessionID, encryptionKey, err = broker.newSession(context.Background(), username, lang, mode, providerID)
+	sessionID, encryptionKey, err = broker.newSession(context.Background(), providerUsername, lang, mode, providerID, unixUsername)
 	if err != nil {
 		return "", "", err
 	}
 
+	username := unixUsername
+	if username == "" {
+		username = providerUsername
+	}
 	m.transactionsToBrokerMu.Lock()
 	defer m.transactionsToBrokerMu.Unlock()
 	log.Debugf(context.Background(), "%s: New %s session for %q",
 		sessionID, mode, username)
 	m.transactionsToBroker[sessionID] = broker
-	m.sessionsToUsername[sessionID] = username
+	m.sessionsToUsernames[sessionID] = sessionUsernames{account: username, login: loginName}
 	m.sessionsToServiceName[sessionID] = serviceName
 	m.sessionsToConnection[sessionID] = connectionID
 	return sessionID, encryptionKey, nil
@@ -216,7 +201,7 @@ func (m *Manager) EndSession(sessionID string) error {
 	log.Debugf(context.Background(), "%s: End session %q",
 		sessionID, b.Name)
 	delete(m.transactionsToBroker, sessionID)
-	delete(m.sessionsToUsername, sessionID)
+	delete(m.sessionsToUsernames, sessionID)
 	delete(m.sessionsToServiceName, sessionID)
 	delete(m.sessionsToConnection, sessionID)
 	m.transactionsToBrokerMu.Unlock()
@@ -231,17 +216,18 @@ func (m *Manager) CheckSessionOwnership(sessionID, connectionID string) error {
 	return m.checkSessionOwnershipLocked(sessionID, connectionID)
 }
 
-// OwnedSession returns the broker, the username and the PAM service name of
-// the session, after checking that it was created by the given client connection.
-func (m *Manager) OwnedSession(sessionID, connectionID string) (broker *Broker, username, serviceName string, err error) {
+// OwnedSession returns session details after checking the client connection.
+// username identifies the account; loginName is the name the client supplied.
+func (m *Manager) OwnedSession(sessionID, connectionID string) (broker *Broker, username, loginName, serviceName string, err error) {
 	m.transactionsToBrokerMu.RLock()
 	defer m.transactionsToBrokerMu.RUnlock()
 
 	if err := m.checkSessionOwnershipLocked(sessionID, connectionID); err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 
-	return m.transactionsToBroker[sessionID], m.sessionsToUsername[sessionID], m.sessionsToServiceName[sessionID], nil
+	names := m.sessionsToUsernames[sessionID]
+	return m.transactionsToBroker[sessionID], names.account, names.login, m.sessionsToServiceName[sessionID], nil
 }
 
 // checkSessionOwnershipLocked is CheckSessionOwnership with transactionsToBrokerMu held.
@@ -279,7 +265,7 @@ func (m *Manager) AbandonSession(sessionID string) {
 	m.transactionsToBrokerMu.Lock()
 	broker := m.transactionsToBroker[sessionID]
 	delete(m.transactionsToBroker, sessionID)
-	delete(m.sessionsToUsername, sessionID)
+	delete(m.sessionsToUsernames, sessionID)
 	delete(m.sessionsToServiceName, sessionID)
 	delete(m.sessionsToConnection, sessionID)
 	m.transactionsToBrokerMu.Unlock()

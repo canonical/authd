@@ -39,7 +39,7 @@ const (
 	// LatestAPIVersion is the latest API version supported by the broker. It should be incremented when a non backward
 	// compatible change is made to the API.
 	// Note: Remember to also bump the LatestAPIVersion in internal/brokers/dbusbroker.go.
-	LatestAPIVersion uint = 3
+	LatestAPIVersion uint = 4
 
 	maxAuthAttempts               = 3
 	maxRequestDuration            = 5 * time.Second
@@ -107,8 +107,9 @@ type Broker struct {
 }
 
 type session struct {
-	username   string
-	providerID string // stable provider identifier; empty until learned via auth or cache migration
+	username     string
+	unixUsername string // existing account name supplied by authd; empty for new accounts
+	providerID   string // stable provider identifier; empty until learned via auth or cache migration
 	// Keep the expected identity even when its cache directory is missing.
 	expectedProviderID string
 	lang               string
@@ -130,6 +131,7 @@ type session struct {
 	// Data to pass from one request to another.
 	deviceAuthResponse        *oauth2.DeviceAuthResponse
 	authInfo                  *token.AuthCachedInfo
+	authInfoHasFreshIdentity  bool // for the new-password step
 	mfaFlowActive             *himmelblau.MFAFlowState
 	mfaChallengeInfo          *himmelblau.MFAChallengeInfo
 	entraAuthPasswordHash     string // pre-computed hash (not plaintext) for offline use
@@ -162,6 +164,31 @@ func (s *session) verifyProviderID(providerID string) error {
 	return nil
 }
 
+func (s *session) hasBoundProviderID(providerID string) bool {
+	return providerID != "" && (providerID == s.expectedProviderID || providerID == s.providerID)
+}
+
+// verifyAuthenticatedIdentity permits a provider username change only when
+// the provider ID was already bound to this session.
+func (b *Broker) verifyAuthenticatedIdentity(session *session, userInfo info.User) error {
+	if session.expectedProviderID != "" && userInfo.ProviderID == "" {
+		return fmt.Errorf("%w for %q; contact your administrator", errProviderIDMismatch, session.username)
+	}
+	if err := session.verifyProviderID(userInfo.ProviderID); err != nil {
+		return err
+	}
+	if session.hasBoundProviderID(userInfo.ProviderID) {
+		return nil
+	}
+	if b.provider.NormalizeUsername(session.username) == b.provider.NormalizeUsername(userInfo.Name) {
+		return nil
+	}
+
+	return &providerErrors.ForDisplayError{
+		Message: fmt.Sprintf("Authentication failure: requested username %q does not match the authenticated username %q", session.username, userInfo.Name),
+	}
+}
+
 func (s *session) loadAuthInfo(path string) (*token.AuthCachedInfo, error) {
 	authInfo, err := token.LoadAuthInfo(path)
 	if err != nil {
@@ -171,6 +198,15 @@ func (s *session) loadAuthInfo(path string) (*token.AuthCachedInfo, error) {
 		return nil, err
 	}
 	return authInfo, nil
+}
+
+// cachedInfoMatchesUsername reports whether the cached user name matches
+// username. An empty cached name is accepted for legacy caches.
+func (b *Broker) cachedInfoMatchesUsername(cachedInfo *token.AuthCachedInfo, username string) bool {
+	if cachedInfo == nil || cachedInfo.UserInfo.Name == "" {
+		return true
+	}
+	return b.provider.NormalizeUsername(cachedInfo.UserInfo.Name) == b.provider.NormalizeUsername(username)
 }
 
 // extractEntraUserInfo decodes identity claims from an Entra access token.
@@ -192,19 +228,19 @@ func (b *Broker) extractEntraUserInfo(token *oauth2.Token) (info.User, error) {
 	return userInfo, nil
 }
 
-// userInfoFromEntraAccessToken checks first-login access-token identity against
-// the session username and any cached provider ID.
+// userInfoFromEntraAccessToken validates first-login user info against the
+// session and provider username policy.
 func (b *Broker) userInfoFromEntraAccessToken(session *session, token *oauth2.Token) (info.User, error) {
 	userInfo, err := b.extractEntraUserInfo(token)
 	if err != nil {
 		return info.User{}, err
 	}
 
-	if err := b.provider.VerifyUsername(session.username, userInfo.Name); err != nil {
-		return info.User{}, fmt.Errorf("username verification failed: %w", err)
-	}
-	if err := session.verifyProviderID(userInfo.ProviderID); err != nil {
+	if err := b.verifyAuthenticatedIdentity(session, userInfo); err != nil {
 		return info.User{}, err
+	}
+	if err := b.provider.ValidateUsername(userInfo.Name); err != nil {
+		return info.User{}, fmt.Errorf("username validation failed: %w", err)
 	}
 
 	return userInfo, nil
@@ -244,7 +280,7 @@ func (b *Broker) populateAuthInfo(ctx context.Context, session *session, t *oaut
 		return nil, AuthDenied, errorMessageForDisplay(err, "Could not get user info")
 	}
 
-	if !b.userNameIsAllowed(authInfo.UserInfo.Name) {
+	if !b.authenticatedUserIsAllowed(authInfo.UserInfo) {
 		log.Warning(context.Background(), b.userNotAllowedLogMsg(authInfo.UserInfo.Name))
 		return nil, AuthDenied, permissionDeniedMessage("Authentication failure: user not allowed in broker configuration")
 	}
@@ -284,6 +320,18 @@ func NewBrokers(cfg Config, apiInterfaces []string) ([]*Broker, error) {
 	cfg, err := loadBrokerConfig(cfg, configProvider)
 	if err != nil {
 		return nil, err
+	}
+
+	// Share the owner state and its lock even when no configuration file was
+	// loaded, so all interfaces see the same owner.
+	if cfg.ownerMutex == nil {
+		cfg.ownerMutex = &sync.RWMutex{}
+	}
+	if cfg.ownerState == nil {
+		cfg.ownerState = &ownerState{
+			owner:                 cfg.owner,
+			firstUserBecomesOwner: cfg.firstUserBecomesOwner,
+		}
 	}
 
 	brokers := make([]*Broker, 0, len(apiInterfaces))
@@ -514,7 +562,15 @@ func (b *Broker) ensureCompatibilitySymlink(linkPath, target string) error {
 		return os.Symlink(relTarget, linkPath)
 	}
 	if filepath.Clean(existingTarget) != filepath.Clean(target) {
-		return fmt.Errorf("cache compatibility symlink already points to %q", existingTarget)
+		cachedInfo, loadErr := token.LoadAuthInfo(filepath.Join(existingTarget, "token.json"))
+		if loadErr != nil || b.cachedInfoMatchesUsername(cachedInfo, filepath.Base(linkPath)) {
+			return fmt.Errorf("cache compatibility symlink already points to %q", existingTarget)
+		}
+		log.Warningf(context.Background(), "Replacing stale cache compatibility symlink %q pointing to %q: cached user %q does not match %q", linkPath, existingTarget, cachedInfo.UserInfo.Name, filepath.Base(linkPath))
+		if rmErr := os.Remove(linkPath); rmErr != nil {
+			return fmt.Errorf("could not replace stale cache compatibility symlink %q: %w", linkPath, rmErr)
+		}
+		return os.Symlink(relTarget, linkPath)
 	}
 
 	// The symlink resolves to the right target, but may be stored as an absolute
@@ -667,6 +723,40 @@ func (b *Broker) ensureUsernameCompatibilityPath(session *session, providerIDDir
 	}
 
 	return b.ensureCompatibilitySymlink(usernameDir, providerIDDir)
+}
+
+// updateUsernameCompatibilitySymlinks removes the old username compatibility
+// symlink after a provider username change and points the new username path at
+// the provider ID cache.
+func (b *Broker) updateUsernameCompatibilitySymlinks(session *session, newUsername string) {
+	oldUsernameDir, err := b.userDataDir(session.username)
+	if err != nil {
+		log.Warningf(context.Background(), "Could not determine cache path for old username %q: %v", session.username, err)
+	} else if filepath.Clean(oldUsernameDir) != filepath.Clean(session.userDataDir) {
+		if info, lstatErr := os.Lstat(oldUsernameDir); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, evalErr := b.cacheSymlinkTarget(oldUsernameDir); evalErr == nil &&
+				filepath.Clean(target) == filepath.Clean(session.userDataDir) {
+				if rmErr := os.Remove(oldUsernameDir); rmErr != nil {
+					log.Warningf(context.Background(), "Could not remove stale username compatibility symlink %q: %v", oldUsernameDir, rmErr)
+				}
+			}
+		}
+	}
+
+	if session.providerID == "" {
+		return
+	}
+	newUsernameDir, err := b.userDataDir(newUsername)
+	if err != nil {
+		log.Warningf(context.Background(), "Could not determine cache path for new username %q: %v", newUsername, err)
+		return
+	}
+	if filepath.Clean(newUsernameDir) == filepath.Clean(session.userDataDir) {
+		return
+	}
+	if err := b.ensureCompatibilitySymlink(newUsernameDir, session.userDataDir); err != nil {
+		log.Warningf(context.Background(), "Could not create cache compatibility symlink %q: %v", newUsernameDir, err)
+	}
 }
 
 // adoptProviderIDDir points the session at the provider ID-keyed cache directory. It is only
@@ -834,6 +924,12 @@ func (b *Broker) userDataDir(basePath string) (string, error) {
 // identifier from authd's database. It binds the session to that identity and is
 // used to locate the provider ID-keyed cache directory.
 func (b *Broker) NewSession(username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
+	return b.NewSessionForUser(username, lang, mode, providerID, "")
+}
+
+// NewSessionForUser starts a session with the existing Unix account name supplied
+// by authd. An empty unixUsername means no existing account was selected.
+func (b *Broker) NewSessionForUser(username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
 	if username == "" {
 		return "", "", errors.New("username is required")
 	}
@@ -841,6 +937,7 @@ func (b *Broker) NewSession(username, lang, mode, providerID string) (sessionID,
 	sessionID = uuid.New().String()
 	s := session{
 		username:           username,
+		unixUsername:       unixUsername,
 		expectedProviderID: providerID,
 		lang:               lang,
 		mode:               mode,
@@ -882,39 +979,62 @@ func (b *Broker) NewSession(username, lang, mode, providerID string) (sessionID,
 			return "", "", err
 		}
 		setCachePaths(&s, s.userDataDir)
+		usernameDir := s.userDataDir
 
 		// Attempt to migrate a legacy username-based cache directory to the provider ID-based layout.
 		// If the entry at the username path is already a compatibility symlink from a prior
 		// migration, resolve it and update paths.  If it is a real directory whose cached
 		// token contains a provider ID, rename the directory and leave the symlink behind.
-		if linkInfo, lstatErr := os.Lstat(s.userDataDir); lstatErr == nil {
+		if linkInfo, lstatErr := os.Lstat(usernameDir); lstatErr == nil {
 			switch {
 			case linkInfo.Mode()&os.ModeSymlink != 0:
-				if providerIDDir, evalErr := b.cacheSymlinkTarget(s.userDataDir); evalErr == nil {
+				if providerIDDir, evalErr := b.cacheSymlinkTarget(usernameDir); evalErr == nil {
 					setCachePaths(&s, providerIDDir)
-					cachedInfo, loadErr := s.loadAuthInfo(s.tokenPath)
-					if loadErr == nil {
-						s.providerID = cachedInfo.UserInfo.ProviderID
-					} else if !errors.Is(loadErr, os.ErrNotExist) {
+					cachedInfo, loadErr := token.LoadAuthInfo(s.tokenPath)
+					if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 						return "", "", loadErr
+					}
+					if loadErr == nil {
+						if !b.cachedInfoMatchesUsername(cachedInfo, username) {
+							// The cached user was renamed, so this compatibility symlink no longer
+							// belongs to the requested username. Remove it and start from a fresh
+							// username-based path without binding the session to the old identity.
+							log.Warningf(context.Background(), "Removing stale cache compatibility symlink %q: cached user %q does not match %q", usernameDir, cachedInfo.UserInfo.Name, username)
+							if rmErr := os.Remove(usernameDir); rmErr != nil {
+								return "", "", fmt.Errorf("could not remove stale cache compatibility symlink %q: %w", usernameDir, rmErr)
+							}
+							setCachePaths(&s, usernameDir)
+						} else {
+							if err := s.verifyProviderID(cachedInfo.UserInfo.ProviderID); err != nil {
+								return "", "", err
+							}
+							s.providerID = cachedInfo.UserInfo.ProviderID
+						}
 					}
 				} else {
 					// The compatibility symlink is dangling or unsafe. Leaving it in place would make
 					// subsequent cache writes fail or follow an untrusted target. Remove it so the
 					// username path can be recreated as a fresh cache dir.
-					log.Warningf(context.Background(), "Removing dangling cache symlink %q: %v", s.userDataDir, evalErr)
-					if rmErr := os.Remove(s.userDataDir); rmErr != nil {
-						log.Warningf(context.Background(), "Could not remove dangling cache symlink %q: %v", s.userDataDir, rmErr)
+					log.Warningf(context.Background(), "Removing dangling cache symlink %q: %v", usernameDir, evalErr)
+					if rmErr := os.Remove(usernameDir); rmErr != nil {
+						log.Warningf(context.Background(), "Could not remove dangling cache symlink %q: %v", usernameDir, rmErr)
 					}
 				}
 			case linkInfo.IsDir():
-				cachedInfo, loadErr := s.loadAuthInfo(s.tokenPath)
+				cachedInfo, loadErr := token.LoadAuthInfo(s.tokenPath)
 				if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 					return "", "", loadErr
 				}
-				if loadErr == nil && cachedInfo.UserInfo.ProviderID != "" {
-					if err := b.ensureProviderIDCacheDir(&s, cachedInfo.UserInfo.ProviderID); err != nil {
-						return "", "", err
+				if loadErr == nil {
+					if !b.cachedInfoMatchesUsername(cachedInfo, username) {
+						log.Warningf(context.Background(), "Ignoring stale cache directory %q: cached user %q does not match %q", usernameDir, cachedInfo.UserInfo.Name, username)
+					} else if cachedInfo.UserInfo.ProviderID != "" {
+						if err := s.verifyProviderID(cachedInfo.UserInfo.ProviderID); err != nil {
+							return "", "", err
+						}
+						if err := b.ensureProviderIDCacheDir(&s, cachedInfo.UserInfo.ProviderID); err != nil {
+							return "", "", err
+						}
 					}
 				}
 			}
@@ -1563,7 +1683,7 @@ func (b *Broker) deviceAuth(ctx context.Context, session *session) (string, isAu
 
 	// Store the auth info in the session so that we can use it when handling the
 	// next IsAuthenticated call for the new password mode.
-	session.authInfo = authInfo
+	session.authInfo, session.authInfoHasFreshIdentity = authInfo, true
 	session.nextAuthModes = []string{authmodes.NewPassword}
 
 	return AuthNext, nil
@@ -1594,11 +1714,12 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 	if session.mode == sessionmode.ChangePassword || session.mode == sessionmode.ChangePasswordOld {
 		// Store the auth info in the session so that we can use it when handling the
 		// next IsAuthenticated call for the new password mode.
-		session.authInfo = authInfo
+		session.authInfo, session.authInfoHasFreshIdentity = authInfo, false
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
 	}
 
+	var freshProviderIdentity bool
 	// Refresh the token on every online login (even if it has not expired) to
 	// re-verify the account with the provider. This refresh is also the live
 	// disabled/revoked-user check. Tokens obtained via the Entra auth flow are issued by the
@@ -1617,8 +1738,9 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		log.Debugf(context.Background(), "Starting token refresh for user %q", session.username)
 		if authInfo.ObtainedViaEntraAuth {
 			authInfo, err = b.refreshEntraToken(ctx, session, authInfo)
+			freshProviderIdentity = err == nil
 		} else {
-			authInfo, err = b.refreshToken(ctx, session, authInfo)
+			authInfo, freshProviderIdentity, err = b.refreshToken(ctx, session, authInfo)
 		}
 		if err == nil {
 			log.Debugf(context.Background(), "Successfully refreshed token for user %q", session.username)
@@ -1701,7 +1823,7 @@ func (b *Broker) passwordAuth(ctx context.Context, session *session, secret stri
 		return access, data
 	}
 
-	return b.finishAuth(session, authInfo)
+	return b.finishAuth(session, authInfo, freshProviderIdentity)
 }
 
 func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword string) (string, isAuthenticatedDataResponse) {
@@ -1736,7 +1858,7 @@ func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword s
 		}
 		return AuthDenied, unexpectedErrMsg("could not load cached token")
 	}
-	session.authInfo = cachedAuthInfo
+	session.authInfo, session.authInfoHasFreshIdentity = cachedAuthInfo, false
 
 	// Existing device registration data for the Entra auth flow (from the cached info).
 	deviceRegistrationData := b.cachedDeviceRegistrationData(session)
@@ -1776,6 +1898,16 @@ func (b *Broker) entraAuth(ctx context.Context, session *session, userPassword s
 	}
 
 	flow, challengeInfo, err := initiate(authOpts)
+	var mfaErr *himmelblau.MFAError
+	if errors.As(err, &mfaErr) && mfaErr.IsMFAUserNotFound() && ctx.Err() == nil &&
+		session.expectedProviderID != "" && strings.Contains(session.unixUsername, "@") &&
+		b.provider.NormalizeUsername(session.username) != b.provider.NormalizeUsername(session.unixUsername) {
+		// A provider rename back to the Unix name can leave the stored alias stale.
+		// Keep the expected provider ID so the fallback cannot change accounts.
+		log.Noticef(context.Background(), "Provider username %q was not found; retrying the bound account's Unix name %q", session.username, session.unixUsername)
+		session.username = session.unixUsername
+		flow, challengeInfo, err = initiate(authOpts)
+	}
 	if err != nil && !passwordSubmitted && b.fido != nil {
 		var mfaErr *himmelblau.MFAError
 		if errors.As(err, &mfaErr) && (mfaErr.IsMFAPasswordRequired() || mfaErr.IsMFADAGFallbackDisabled()) && ctx.Err() == nil {
@@ -2448,7 +2580,7 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 
 	// The MFA token is issued for the Entra native API audience, so standard OIDC
 	// ID token verification (getUserInfo) would fail. Extract user info from the
-	// access-token claims, then cross-check it against the session username.
+	// access-token claims, then check the identity against the session.
 	userInfo, err := b.userInfoFromEntraAccessToken(session, t)
 	if err != nil {
 		log.Errorf(context.Background(), "could not get user info: %s", err)
@@ -2523,12 +2655,12 @@ func (b *Broker) finishEntraAuth(ctx context.Context, session *session, mfaToken
 	// keep working; an existing local password stays valid, so returning
 	// users are not asked to redefine one on every login.
 	if session.entraAuthPasswordHash == "" && !passwordFileExists(*session) {
-		session.authInfo = authInfo
+		session.authInfo, session.authInfoHasFreshIdentity = authInfo, true
 		session.nextAuthModes = []string{authmodes.NewPassword}
 		return AuthNext, nil
 	}
 
-	access, data = b.finishAuth(session, authInfo)
+	access, data = b.finishAuth(session, authInfo, true)
 	if access != AuthGranted {
 		return access, data
 	}
@@ -2694,21 +2826,18 @@ func bypassesPasswordMethod(method string) bool {
 	return method == "AccessPass"
 }
 
-func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (string, isAuthenticatedDataResponse) {
-	if err := session.verifyProviderID(authInfo.UserInfo.ProviderID); err != nil {
+func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo, freshProviderIdentity bool) (string, isAuthenticatedDataResponse) {
+	if err := b.verifyAuthenticatedIdentity(session, authInfo.UserInfo); err != nil {
 		log.Error(context.Background(), err.Error())
-		return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+		return AuthDenied, errorMessageForDisplay(err, accountIdentityChangedMessage)
 	}
-	if b.cfg.shouldRegisterOwner() {
-		if err := b.cfg.registerOwner(b.cfg.ConfigFile, authInfo.UserInfo.Name); err != nil {
-			// The user is not allowed if we fail to create the owner-autoregistration file.
-			// Otherwise the owner might change if the broker is restarted.
-			log.Errorf(context.Background(), "Failed to assign the owner role: %v", err)
-			return AuthDenied, unexpectedErrMsg("failed to assign the owner role")
-		}
+	if err := b.cfg.registerOwnerIfNeeded(b.cfg.ConfigFile, authInfo.UserInfo.Name, authInfo.UserInfo.ProviderID, freshProviderIdentity); err != nil {
+		// Deny if owner registration cannot survive a broker restart.
+		log.Errorf(context.Background(), "Failed to assign the owner role: %v", err)
+		return AuthDenied, unexpectedErrMsg("failed to assign the owner role")
 	}
 
-	if !b.userNameIsAllowed(authInfo.UserInfo.Name) {
+	if !b.authenticatedUserIsAllowed(authInfo.UserInfo) {
 		log.Warning(context.Background(), b.userNotAllowedLogMsg(authInfo.UserInfo.Name))
 		return AuthDenied, permissionDeniedMessage("Authentication failure: user not allowed in broker configuration")
 	}
@@ -2725,7 +2854,7 @@ func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (s
 			existingGroups[name] = struct{}{}
 		}
 	}
-	if b.isOwner(authInfo.UserInfo.Name) {
+	if b.isOwner(authInfo.UserInfo.Name, authInfo.UserInfo.ProviderID) {
 		for _, name := range b.cfg.ownerExtraGroups {
 			if _, exists := existingGroups[name]; !exists {
 				log.Debugf(context.Background(), "Adding owner extra group %q", name)
@@ -2761,6 +2890,9 @@ func (b *Broker) finishAuth(session *session, authInfo *token.AuthCachedInfo) (s
 	}
 	if err != nil {
 		log.Errorf(context.Background(), "Failed to store token: %s. Continuing with login since provider access check is not forced.", err)
+	} else if authInfo.UserInfo.ProviderID != "" && authInfo.UserInfo.Name != "" &&
+		b.provider.NormalizeUsername(authInfo.UserInfo.Name) != b.provider.NormalizeUsername(session.username) {
+		b.updateUsernameCompatibilitySymlinks(session, authInfo.UserInfo.Name)
 	}
 
 	return AuthGranted, userInfoMessage{UserInfo: authInfo.UserInfo}
@@ -2778,9 +2910,9 @@ func (b *Broker) newPassword(session *session, secret string) (string, isAuthent
 		log.Error(context.Background(), "auth info is not set")
 		return AuthDenied, unexpectedErrMsg("auth info is not set")
 	}
-	if err := session.verifyProviderID(authInfo.UserInfo.ProviderID); err != nil {
+	if err := b.verifyAuthenticatedIdentity(session, authInfo.UserInfo); err != nil {
 		log.Error(context.Background(), err.Error())
-		return AuthDenied, errorMessage{Message: accountIdentityChangedMessage}
+		return AuthDenied, errorMessageForDisplay(err, accountIdentityChangedMessage)
 	}
 	if authInfo.UserInfo.ProviderID != "" && session.providerID == "" {
 		if err := b.ensureProviderIDCacheDir(session, authInfo.UserInfo.ProviderID); err != nil {
@@ -2794,17 +2926,19 @@ func (b *Broker) newPassword(session *session, secret string) (string, isAuthent
 		return AuthDenied, unexpectedErrMsg("failed to store password")
 	}
 
-	return b.finishAuth(session, authInfo)
+	return b.finishAuth(session, authInfo, session.authInfoHasFreshIdentity)
 }
 
-// userNameIsAllowed checks whether the user's username is allowed to access the machine.
-func (b *Broker) userNameIsAllowed(userName string) bool {
-	return b.cfg.userNameIsAllowed(b.provider.NormalizeUsername(userName))
+func (b *Broker) authenticatedUserIsAllowed(userInfo info.User) bool {
+	return b.cfg.userNameIsAllowed(b.provider.NormalizeUsername(userInfo.Name), userInfo.ProviderID)
 }
 
 // isOwner returns true if the user is the owner of the machine.
-func (b *Broker) isOwner(userName string) bool {
-	return b.cfg.owner == b.provider.NormalizeUsername(userName)
+func (b *Broker) isOwner(userName, providerID string) bool {
+	b.cfg.ownerMutex.RLock()
+	defer b.cfg.ownerMutex.RUnlock()
+
+	return b.cfg.isOwnerLocked(userName, providerID)
 }
 
 func (b *Broker) userNotAllowedLogMsg(userName string) string {
@@ -3050,16 +3184,20 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 		cacheRotatedToken("user info extraction failure")
 		return oldToken, fmt.Errorf("could not refresh user info from the refreshed Entra token: %w", err)
 	}
-	// getUserInfo (the device-auth refresh path) re-checks this on every refresh,
-	// not just on first login; do the same here so a refreshed Entra token can't
-	// silently swap the cached identity.
-	if err := session.verifyProviderID(userInfo.ProviderID); err != nil {
+	// Check the refreshed identity before replacing cached user info. A username
+	// change is accepted only if its provider ID was already bound to this session.
+	if err := b.verifyAuthenticatedIdentity(session, userInfo); err != nil {
+		if errors.Is(err, errProviderIDMismatch) {
+			return oldToken, err
+		}
+		cacheRotatedToken("username verification failure")
 		return oldToken, err
 	}
-	// Prefer a stable-ID conflict so a rotated token for another account is not cached.
-	if err := b.provider.VerifyUsername(session.username, userInfo.Name); err != nil {
-		cacheRotatedToken("username verification failure")
-		return oldToken, fmt.Errorf("username verification failed: %w", err)
+	// Keep applying provider-specific username validation when refreshed claims
+	// replace cached user info.
+	if err := b.provider.ValidateUsername(userInfo.Name); err != nil {
+		cacheRotatedToken("username validation failure")
+		return oldToken, fmt.Errorf("username validation failed: %w", err)
 	}
 	if userInfo.Gecos == "" {
 		userInfo.Gecos = oldToken.UserInfo.Gecos
@@ -3070,8 +3208,8 @@ func (b *Broker) refreshEntraToken(ctx context.Context, session *session, oldTok
 	return oldToken, nil
 }
 
-// refreshToken refreshes the OAuth2 token and returns the updated AuthCachedInfo.
-func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, error) {
+// refreshToken refreshes the OAuth2 token and reports whether the user info came from fresh claims.
+func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *token.AuthCachedInfo) (*token.AuthCachedInfo, bool, error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, maxRequestDuration)
 	defer cancel()
 	// Build a token carrying only the refresh token, like refreshEntraToken
@@ -3080,7 +3218,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 	// actually expired, without mutating the caller's cached oldToken.
 	oauthToken, err := session.oauth2Config.TokenSource(timeoutCtx, &oauth2.Token{RefreshToken: oldToken.Token.RefreshToken}).Token()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	refreshed := *oldToken
 	tokenCopy := *oldToken.Token
@@ -3098,6 +3236,9 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 	// Update the raw ID token. Treat an absent, null, or empty id_token the same:
 	// keep the cached one rather than storing an empty value.
 	rawIDToken, _ := oauthToken.Extra("id_token").(string)
+	// With no ID token at all, getUserInfo uses the fresh access token to fetch claims.
+	// Re-verifying a cached ID token, on the other hand, does not make its claims fresh.
+	freshProviderIdentity := rawIDToken != "" || oldToken.RawIDToken == ""
 	if rawIDToken == "" {
 		log.Debug(context.Background(), "refreshed token does not contain an ID token, keeping the old one")
 		rawIDToken = oldToken.RawIDToken
@@ -3121,7 +3262,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 		if !errors.Is(err, errProviderIDMismatch) {
 			cacheRotatedToken("user info refresh failure")
 		}
-		return oldToken, err
+		return oldToken, false, err
 	}
 	if t.UserInfo.Gecos == "" {
 		t.UserInfo.Gecos = oldToken.UserInfo.Gecos
@@ -3129,7 +3270,7 @@ func (b *Broker) refreshToken(ctx context.Context, session *session, oldToken *t
 
 	t.UserInfo.Groups = oldToken.UserInfo.Groups
 
-	return t, nil
+	return t, freshProviderIdentity, nil
 }
 
 // getUserInfo verifies and parses the raw ID token and returns the user info from it.
@@ -3198,11 +3339,11 @@ func (b *Broker) getUserInfo(ctx context.Context, session *session, token *oauth
 
 	// Check stable identity first so refreshToken can avoid persisting a rotated
 	// token from another account.
-	if err = session.verifyProviderID(userInfo.ProviderID); err != nil {
+	if err = b.verifyAuthenticatedIdentity(session, userInfo); err != nil {
 		return info.User{}, err
 	}
-	if err = b.provider.VerifyUsername(session.username, userInfo.Name); err != nil {
-		return info.User{}, fmt.Errorf("username verification failed: %w", err)
+	if err = b.provider.ValidateUsername(userInfo.Name); err != nil {
+		return info.User{}, fmt.Errorf("username validation failed: %w", err)
 	}
 
 	// This means that home was not provided by the claims, so we need to set it to the broker default.
@@ -3235,10 +3376,14 @@ func (b *Broker) maybeRegisterDevice(ctx context.Context, session *session, auth
 		return cleanup, AuthCancelled, nil
 	}
 
+	username := authInfo.UserInfo.Name
+	if username == "" {
+		username = session.username
+	}
 	// The provider must not modify existingData (see providers.DeviceRegisterer),
 	// so comparing the returned data against it detects a fresh registration.
 	deviceRegistrationData, cleanup, err := dr.MaybeRegisterDevice(ctx, regToken,
-		session.username,
+		username,
 		b.cfg.issuerURL,
 		existingData,
 	)

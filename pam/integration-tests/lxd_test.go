@@ -19,8 +19,15 @@ func init() {
 	testutils.RegisterLXDProvisionHook(warmupRustBuildCache)
 }
 
-func warmupGoBuildCache(t *testing.T, containerName string) {
+func warmupGoBuildCache(t *testing.T, containerName string, runAsRoot bool) {
 	t.Helper()
+
+	// Root tests use their own cache under /root, so warming the ubuntu
+	// user's cache would compile everything twice.
+	if runAsRoot {
+		t.Logf("Skipping Go build cache pre-warm in %s: tests run as root", containerName)
+		return
+	}
 
 	projectRoot := testutils.ProjectRoot()
 
@@ -45,8 +52,15 @@ func warmupGoBuildCache(t *testing.T, containerName string) {
 	t.Logf("Go build cache pre-warmed in %s", containerName)
 }
 
-func warmupRustBuildCache(t *testing.T, containerName string) {
+func warmupRustBuildCache(t *testing.T, containerName string, runAsRoot bool) {
 	t.Helper()
+
+	// Root tests use their own cache under /root, so warming the ubuntu
+	// user's cache would compile everything twice.
+	if runAsRoot {
+		t.Logf("Skipping Rust NSS build cache pre-warm in %s: tests run as root", containerName)
+		return
+	}
 
 	projectRoot := testutils.ProjectRoot()
 

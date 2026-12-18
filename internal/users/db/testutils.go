@@ -130,7 +130,6 @@ func createDBFromYAMLReader(r io.Reader, destDir string) (err error) {
 	if err != nil {
 		return err
 	}
-
 	db, err := New(destDir)
 	if err != nil {
 		return err
@@ -140,6 +139,17 @@ func createDBFromYAMLReader(r io.Reader, destDir string) (err error) {
 			err = errors.Join(err, closeErr)
 		}
 	}()
+
+	sourceSchemaHasProviderUsername := true
+	if version, ok := dbContent["schema_version"].(int); ok {
+		sourceSchemaHasProviderUsername = version >= schemaVersionWithProviderUsername
+	}
+	if !sourceSchemaHasProviderUsername {
+		// New creates the latest schema, so drop the provider username index to match the source schema.
+		if _, err = db.db.Exec(`DROP INDEX IF EXISTS "idx_user_provider_username"`); err != nil {
+			return err
+		}
+	}
 
 	tablesInOrder := []string{"users", "groups", "users_to_groups", "schema_version"}
 
@@ -176,6 +186,12 @@ func createDBFromYAMLReader(r io.Reader, destDir string) (err error) {
 		}
 
 		for _, record := range records {
+			if table == "users" && sourceSchemaHasProviderUsername {
+				if _, exists := record["provider_username"]; !exists {
+					record["provider_username"] = record["name"]
+				}
+			}
+
 			columns := ""
 			values := ""
 			var vals []any

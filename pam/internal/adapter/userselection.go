@@ -96,15 +96,25 @@ func (m userSelectionModel) Update(msg tea.Msg) (userSelectionModel, tea.Cmd) {
 					currentUser, selectedUser),
 			})
 		}
-		if selectedUser != currentUser {
-			err := m.pamMTx.SetItem(pam.User, selectedUser)
+		username := msg.username
+		if !m.enabled && currentUser != "" {
+			// Keep the preset spelling intact when user selection is disabled
+			// so a case-only event cannot switch accounts on case-sensitive NSS.
+			username = currentUser
+		}
+		// Preserve the typed spelling in PAM_USER so a local-broker handoff
+		// (PAM_IGNORE) keeps the exact name for case-sensitive NSS sources.
+		// Successful authd logins overwrite PAM_USER with the canonical Unix name.
+		if username != currentUser {
+			err := m.pamMTx.SetItem(pam.User, username)
 			if cmd := maybeSendPamError(err); cmd != nil {
 				return m, cmd
 			}
 		}
+
 		m.selected = selectedUser != ""
 		// synchronise our internal validated field and the text one.
-		m.SetValue(msg.username)
+		m.SetValue(username)
 		if !m.selected {
 			return m, nil
 		}
@@ -153,8 +163,8 @@ func (m userSelectionModel) Username() string {
 	if m.clientType == InteractiveTerminal && !m.selected {
 		return ""
 	}
-	// authd uses lowercase usernames
-	return strings.ToLower(m.Value())
+	// NSS may resolve different spellings to different accounts.
+	return m.Value()
 }
 
 // Focus sets the focus state on the model. We also mark as the user is not

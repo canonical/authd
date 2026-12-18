@@ -70,61 +70,6 @@ func TestNewManager(t *testing.T) {
 	}
 }
 
-func TestSetDefaultBrokerForUser(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		exists bool
-
-		wantErr bool
-	}{
-		"Successfully_assigns_existent_broker_to_user": {exists: true},
-
-		"Error_when_broker_does_not_exist": {wantErr: true},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			m, err := brokers.NewManager(context.Background(), filepath.Join(brokerConfFixtures, "mixed_brokers"), nil)
-			require.NoError(t, err, "Setup: could not create manager")
-
-			want := m.AvailableBrokers()[0]
-			if !tc.exists {
-				want.ID = "does not exist"
-			}
-
-			err = m.SetBroker(want.ID, "user@example.com")
-			if tc.wantErr {
-				require.Error(t, err, "SetDefaultBrokerForUser should return an error, but did not")
-				return
-			}
-			require.NoError(t, err, "SetDefaultBrokerForUser should not return an error, but did")
-
-			got := m.BrokerForUser("user@example.com")
-			require.Equal(t, want.ID, got.ID, "SetDefaultBrokerForUser should have assiged the expected broker, but did not")
-		})
-	}
-}
-
-func TestBrokerForUser(t *testing.T) {
-	t.Parallel()
-
-	m, err := brokers.NewManager(context.Background(), filepath.Join(brokerConfFixtures, "valid_brokers"), nil)
-	require.NoError(t, err, "Setup: could not create manager")
-
-	err = m.SetBroker(brokers.LocalBrokerName, "user@example.com")
-	require.NoError(t, err, "Setup: could not set default broker")
-
-	// Broker for user should return the assigned broker
-	got := m.BrokerForUser("user@example.com")
-	require.Equal(t, brokers.LocalBrokerName, got.ID, "BrokerForUser should return the assigned broker, but did not")
-
-	// Broker for user should return nil if no broker is assigned
-	got = m.BrokerForUser("no_broker")
-	require.Nil(t, got, "BrokerForUser should return nil if no broker is assigned, but did not")
-}
-
 func TestBrokerFromSessionID(t *testing.T) {
 	t.Parallel()
 
@@ -229,7 +174,7 @@ func TestNewSession(t *testing.T) {
 				tc.sessionMode = "auth"
 			}
 
-			gotID, gotEKey, err := m.NewSession(tc.brokerID, tc.username, "some_lang", tc.sessionMode, "", "sshd", testConnectionID)
+			gotID, gotEKey, err := m.NewSession(tc.brokerID, tc.username, tc.username, "", "some_lang", tc.sessionMode, "", "sshd", testConnectionID)
 			if tc.wantErr {
 				require.Error(t, err, "NewSession should return an error, but did not")
 				return
@@ -251,14 +196,14 @@ func TestNewSession(t *testing.T) {
 			require.Error(t, m.CheckSessionOwnership("unknown-session", testConnectionID),
 				"CheckSessionOwnership should refuse unknown sessions")
 
-			ownedBroker, username, serviceName, err := m.OwnedSession(gotID, testConnectionID)
+			ownedBroker, username, _, serviceName, err := m.OwnedSession(gotID, testConnectionID)
 			require.NoError(t, err, "OwnedSession should return the session of its client connection")
 			require.Equal(t, wantBroker.ID, ownedBroker.ID, "OwnedSession should return the broker of the session")
 			require.Equal(t, tc.username, username, "OwnedSession should return the username of the session")
 			require.Equal(t, "sshd", serviceName, "OwnedSession should return the PAM service name of the session")
-			_, _, _, err = m.OwnedSession(gotID, "other-connection")
+			_, _, _, _, err = m.OwnedSession(gotID, "other-connection")
 			require.ErrorIs(t, err, brokers.ErrSessionNotOwned, "OwnedSession should refuse another client connection")
-			_, _, _, err = m.OwnedSession("unknown-session", testConnectionID)
+			_, _, _, _, err = m.OwnedSession("unknown-session", testConnectionID)
 			require.Error(t, err, "OwnedSession should refuse unknown sessions")
 		})
 	}
@@ -343,13 +288,13 @@ func TestStartAndEndSession(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		id, key, err := m.NewSession(b1.ID, "user1@example.com", "some_lang", "auth", "", "sshd", testConnectionID)
+		id, key, err := m.NewSession(b1.ID, "user1@example.com", "user1@example.com", "", "some_lang", "auth", "", "sshd", testConnectionID)
 		firstID, firstKey, firstErr = &id, &key, &err
 	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		id, key, err := m.NewSession(b2.ID, "user2", "some_lang", "auth", "", "gdm-authd", testConnectionID+"-other")
+		id, key, err := m.NewSession(b2.ID, "user2", "user2", "", "some_lang", "auth", "", "gdm-authd", testConnectionID+"-other")
 		secondID, secondKey, secondErr = &id, &key, &err
 	}()
 	wg.Wait()
@@ -422,9 +367,9 @@ func TestEndSessionsForConnection(t *testing.T) {
 	}
 	require.NotEmpty(t, b.ID, "Setup: could not find the test broker in the manager")
 
-	firstID, _, err := m.NewSession(b.ID, "first", "some_lang", "auth", "", "sshd", "first-connection")
+	firstID, _, err := m.NewSession(b.ID, "first", "first", "", "some_lang", "auth", "", "sshd", "first-connection")
 	require.NoError(t, err, "Setup: could not create the first session")
-	secondID, _, err := m.NewSession(b.ID, "second", "some_lang", "auth", "", "sshd", "second-connection")
+	secondID, _, err := m.NewSession(b.ID, "second", "second", "", "some_lang", "auth", "", "sshd", "second-connection")
 	require.NoError(t, err, "Setup: could not create the second session")
 
 	firstEnded := testutils.WatchBrokerMockEndSession(testutils.GenerateSessionID("first"))
@@ -441,9 +386,9 @@ func TestEndSessionsForConnection(t *testing.T) {
 	}
 
 	// Abandoning a session must not affect other sessions of the same connection.
-	thirdID, _, err := m.NewSession(b.ID, "third", "some_lang", "auth", "", "sshd", "shared-connection")
+	thirdID, _, err := m.NewSession(b.ID, "third", "third", "", "some_lang", "auth", "", "sshd", "shared-connection")
 	require.NoError(t, err, "Setup: could not create the third session")
-	fourthID, _, err := m.NewSession(b.ID, "fourth", "some_lang", "auth", "", "sshd", "shared-connection")
+	fourthID, _, err := m.NewSession(b.ID, "fourth", "fourth", "", "some_lang", "auth", "", "sshd", "shared-connection")
 	require.NoError(t, err, "Setup: could not create the fourth session")
 
 	m.AbandonSession(thirdID)
@@ -480,7 +425,7 @@ func TestAbandonSessionDoesNotWaitForTheBroker(t *testing.T) {
 	require.NotEmpty(t, b.ID, "Setup: could not find the test broker in the manager")
 
 	const username = "unresponsive"
-	sessionID, _, err := m.NewSession(b.ID, username, "some_lang", "auth", "", "sshd", testConnectionID)
+	sessionID, _, err := m.NewSession(b.ID, username, username, "", "some_lang", "auth", "", "sshd", testConnectionID)
 	require.NoError(t, err, "Setup: could not create the session")
 
 	endSession := testutils.BlockBrokerMockCall(testutils.GenerateSessionID(username))

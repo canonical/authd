@@ -73,7 +73,8 @@ sudo snap refresh authd-google
 
 Keep in mind that this version is not tested and may be incompatible with the current released version of authd.
 
-To switch back to stable after trying the edge channel:
+To switch back to stable after trying the edge channel, first check whether
+you need to [restore the owner's username](ref::owner-broker-rollback).
 
 ::::{tab-set}
 :sync-group: broker

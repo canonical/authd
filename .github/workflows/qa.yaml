@@ -191,6 +191,7 @@ jobs:
       AUTHD_TESTS_USE_LXD: true
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/free-disk-space
       - id: setup-go-tests
         uses: ./.github/actions/setup-go-tests
       - uses: ./.github/actions/setup-go-coverage-tests
@@ -276,6 +277,7 @@ jobs:
       AUTHD_TESTS_USE_LXD: true
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/free-disk-space
       - id: setup-go-tests
         uses: ./.github/actions/setup-go-tests
       - uses: ./.github/actions/setup-go-coverage-tests

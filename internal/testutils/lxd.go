@@ -61,17 +61,18 @@ var (
 	canUseLXD     bool
 
 	lxdProvisionHooksMu sync.Mutex
-	lxdProvisionHooks   []func(t *testing.T, containerName string)
+	lxdProvisionHooks   []func(t *testing.T, containerName string, runAsRoot bool)
 )
 
 // RegisterLXDProvisionHook registers a function to run during container
 // provisioning, after system packages are installed but before the
 // provisioning marker is written. Use this to pre-warm build caches or
-// perform any other one-time test-specific setup.
+// perform any other one-time test-specific setup. runAsRoot is true when the
+// test that provisioned the container runs as root.
 //
 // Hooks registered after provisioning has already run for a given container
 // will not execute for that container.
-func RegisterLXDProvisionHook(fn func(t *testing.T, containerName string)) {
+func RegisterLXDProvisionHook(fn func(t *testing.T, containerName string, runAsRoot bool)) {
 	lxdProvisionHooksMu.Lock()
 	defer lxdProvisionHooksMu.Unlock()
 	lxdProvisionHooks = append(lxdProvisionHooks, fn)
@@ -85,6 +86,7 @@ func RunningInLXD() bool {
 
 // RunTestInLXD re-runs the current test inside an LXD container with the
 // specified Ubuntu version if the host version doesn't match.
+// Optional NAME=value entries override the child test's environment.
 //
 // The caller MUST return immediately when this function returns true:
 //
@@ -97,16 +99,33 @@ func RunningInLXD() bool {
 //   - If host Ubuntu version matches: returns false (caller proceeds normally)
 //   - If TESTS_UPDATE_GOLDEN or AUTHD_TESTS_USE_LXD is set: runs test in LXD, returns true
 //   - Otherwise: skips the test, returns true
-func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
+func RunTestInLXD(t *testing.T, ubuntuVersion string, testEnv ...string) bool {
+	t.Helper()
+	return runTestInLXD(t, ubuntuVersion, false, testEnv...)
+}
+
+// RunTestInLXDOnly is like RunTestInLXD, but it never runs the test on the
+// host, even if the host version matches, and runs it as root in the container.
+// Use it for tests that change system state, such as adding local accounts.
+func RunTestInLXDOnly(t *testing.T, ubuntuVersion string, testEnv ...string) bool {
+	t.Helper()
+	return runTestInLXD(t, ubuntuVersion, true, testEnv...)
+}
+
+func runTestInLXD(t *testing.T, ubuntuVersion string, always bool, testEnv ...string) bool {
 	t.Helper()
 
-	// Already inside an LXD container — run the test normally.
+	// Already inside an LXD container — run the test normally unless root is required.
 	if RunningInLXD() {
+		if always && os.Geteuid() != 0 {
+			t.Skip("Skipping: requires root inside LXD")
+			return true
+		}
 		return false
 	}
 
 	// Host version matches — run the test normally.
-	if getHostUbuntuVersion(t) == ubuntuVersion {
+	if !always && getHostUbuntuVersion(t) == ubuntuVersion {
 		return false
 	}
 
@@ -118,15 +137,30 @@ func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
 	}
 
 	requireLXD(t)
-	containerName := getOrCreateLXDContainer(t, ubuntuVersion)
+	containerName := getOrCreateLXDContainer(t, ubuntuVersion, always)
 
 	cwd, err := os.Getwd()
 	require.NoError(t, err, "Setup: could not get working directory")
 
+	home := "/home/ubuntu"
+	if always {
+		// Runs as root: keep root-owned caches out of /home/ubuntu.
+		home = "/root"
+	}
 	env := []string{
 		lxdTestEnvVar + "=1",
 		"PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin",
-		"HOME=/home/ubuntu",
+		"HOME=" + home,
+		// Root does not own the bind-mounted tree, so Git may reject VCS queries.
+		"GOFLAGS=-buildvcs=false",
+	}
+	if always {
+		env = append(env,
+			"GOCACHE=/root/.cache/go-build",
+			"GOPATH=/root/go",
+			// Keep root-owned Rust artifacts out of /home/ubuntu.
+			"TEST_RUST_TARGET=/root/.cache/authd-test/rust-build-artifacts",
+		)
 	}
 	if golden.UpdateEnabled() {
 		env = append(env, golden.UpdateGoldenFilesEnv+"=1")
@@ -152,8 +186,12 @@ func RunTestInLXD(t *testing.T, ubuntuVersion string) bool {
 	goTestArgs = append(goTestArgs, ".")
 
 	ubuntuID := fmt.Sprintf("%d", LXDUbuntuUserID)
+	if always {
+		ubuntuID = "0"
+	}
 	args := []string{"exec", containerName, "--cwd", cwd, "--user", ubuntuID, "--group", ubuntuID, "--", "env"}
 	args = append(args, env...)
+	args = append(args, testEnv...)
 	args = append(args, goTestArgs...)
 
 	// #nosec:G204 - we control the command arguments in tests
@@ -284,7 +322,7 @@ func getHostMachineSlug() string {
 
 // getOrCreateLXDContainer returns the name of a persistent LXD container for
 // the given Ubuntu version. The container is reused across test runs.
-func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
+func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string, runAsRoot bool) string {
 	t.Helper()
 
 	lxdContainersMu.Lock()
@@ -295,7 +333,7 @@ func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
 	lxdContainersMu.Unlock()
 
 	once.Do(func() {
-		ensureLXDContainer(t, ubuntuVersion)
+		ensureLXDContainer(t, ubuntuVersion, runAsRoot)
 	})
 
 	return containerNameForVersion(ubuntuVersion)
@@ -303,7 +341,7 @@ func getOrCreateLXDContainer(t *testing.T, ubuntuVersion string) string {
 
 // ensureLXDContainer ensures an LXD container for the given Ubuntu version
 // exists and is running, creating and provisioning it if necessary.
-func ensureLXDContainer(t *testing.T, ubuntuVersion string) {
+func ensureLXDContainer(t *testing.T, ubuntuVersion string, runAsRoot bool) {
 	t.Helper()
 
 	containerName := containerNameForVersion(ubuntuVersion)
@@ -318,7 +356,7 @@ func ensureLXDContainer(t *testing.T, ubuntuVersion string) {
 	default:
 		// Container doesn't exist — create and provision it.
 		t.Logf("Creating LXD container %s (Ubuntu %s)...", containerName, ubuntuVersion)
-		createLXDContainer(t, containerName, ubuntuVersion)
+		createLXDContainer(t, containerName, ubuntuVersion, runAsRoot)
 	}
 
 	// Ensure transient state is present (lost on container restart).
@@ -349,7 +387,7 @@ func lxcContainerState(containerName string) string {
 }
 
 // createLXDContainer creates and provisions a new LXD container.
-func createLXDContainer(t *testing.T, containerName, ubuntuVersion string) {
+func createLXDContainer(t *testing.T, containerName, ubuntuVersion string, runAsRoot bool) {
 	t.Helper()
 
 	// Map the host UID/GID to Ubuntu's default user (UID/GID 1000) inside the
@@ -377,7 +415,7 @@ func createLXDContainer(t *testing.T, containerName, ubuntuVersion string) {
 	ensureCargoCacheMounts(t, containerName)
 
 	// Install dependencies.
-	provisionLXDContainer(t, containerName)
+	provisionLXDContainer(t, containerName, runAsRoot)
 
 	t.Logf("LXD container %s ready", containerName)
 }
@@ -391,7 +429,7 @@ func lxdImageReferenceForVersion(ubuntuVersion string) string {
 }
 
 // provisionLXDContainer installs all required build/test dependencies.
-func provisionLXDContainer(t *testing.T, containerName string) {
+func provisionLXDContainer(t *testing.T, containerName string, runAsRoot bool) {
 	t.Helper()
 
 	// Check if already provisioned.
@@ -444,7 +482,7 @@ func provisionLXDContainer(t *testing.T, containerName string) {
 	hooks := lxdProvisionHooks
 	lxdProvisionHooksMu.Unlock()
 	for _, hook := range hooks {
-		hook(t, containerName)
+		hook(t, containerName, runAsRoot)
 	}
 
 	// Write the provisioning marker so we skip this on the next run.

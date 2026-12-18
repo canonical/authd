@@ -296,6 +296,10 @@ identity provider) are configured in the `users` section of the
 ## permitted to log in if 'OWNER' is included in the 'allowed_users'
 ## option.
 ##
+## After verifying the owner with the identity provider, the broker can
+## replace the name with 'provider-id:<ID>' and keep the name in a comment.
+## The same account then remains the owner if its username changes.
+##
 ## If this option is left unset, the first user to successfully log in
 ## via this broker will automatically be assigned the owner role. A
 ## drop-in configuration file will be created in broker.conf.d/ to set
@@ -318,63 +322,68 @@ list of allowed users with the `allowed_users` option, while omitting the
 allowed_users = person1@email.com,person2@email.com
 ```
 
-Alternatively, you can directly register someone as the owner by using the `owner`
-option:
+Usernames in `allowed_users` are the usernames from your identity provider.
+Update these entries if those usernames change.
+
+To choose the owner instead of assigning the first user to log in, set `owner`:
 
 ```text
 owner = your@email.com
 ```
 
-Explicitly setting an empty owner, has the same effect as omitting the `OWNER`
-keyword in `allowed_users`:
+To leave the owner role unassigned and disable automatic assignment, set
+`owner` to an empty value:
 
 ```text
 owner = ""
 ```
 
-:::::{admonition} Only my first logged-in user has access to the machine?
-:class: important
-By default, the first logged-in user is defined as the "owner" and only the
-owner can log in.
-To allow more users to log in, update the list of allowed users.
+### Verify the owner binding before renaming the account
 
-If an administrator is the first to log in to a machine and becomes the owner,
-they can ensure that the next user to log in becomes the owner by removing the
-`20-owner-autoregistration.conf` file:
+Have the owner authenticate directly with the identity provider, for example
+using a device code or QR code. Check that the effective `owner` setting now
+contains `provider-id:<ID>` for that account. Look in `broker.conf` and
+`broker.conf.d/`: drop-ins override `broker.conf`, and later filenames override
+earlier ones. The `# Owner name when bound:` comment records the username at the
+time of binding.
 
-::::{tab-set}
-:sync-group: broker
+An offline login, a password change that uses cached identity data, or a
+refresh that reuses a cached ID token does not bind an existing named owner.
+That refresh does not log a warning either. If `owner` still contains a
+username after an online login, check the broker logs for a binding warning.
+The broker leaves
+the original file in place if it cannot update it without changing file access
+or effective settings. If you know the stable ID that the provider returns to
+this broker, you can set `owner` to `provider-id:<ID>` yourself. Check that the
+binding is in place before renaming the account.
 
-:::{tab-item} Microsoft Entra ID
-:sync: msentraid
+### Change the owner
 
-```shell
-sudo rm /var/snap/authd-msentraid/current/broker.conf.d/20-owner-autoregistration.conf
+Set `owner` to the replacement owner's provider username in the file that
+defines it. If the current owner was registered automatically, add the
+replacement in a later drop-in, such as `broker.conf.d/99-owner.conf`:
+
+```ini
+[users]
+owner = """new-owner@example.com"""
 ```
-:::
 
-:::{tab-item} Google IAM
-:sync: google
+Restart the broker and have the new owner sign in. Verify the new binding
+before removing `broker.conf.d/20-owner-autoregistration.conf`. If you remove
+the automatic drop-in while `OWNER` is allowed and `owner` is unset, the next
+user to sign in can become the owner.
 
-```shell
-sudo rm /var/snap/authd-google/current/broker.conf.d/20-owner-autoregistration.conf
-```
-:::
+(ref::owner-broker-rollback)=
+### Roll back to a broker that uses owner names
 
-:::{tab-item} Keycloak
-:sync: keycloak
-
-```shell
-sudo rm /var/snap/authd-oidc/current/broker.conf.d/20-owner-autoregistration.conf
-```
-:::
-::::
-
-
-This file is generated when a user logs in and becomes the owner. If it is
-removed, it will be regenerated on the next successful login.
-
-:::::
+Older brokers may not understand `provider-id:`. Before switching to one,
+keep a local administrator session open and back up the broker configuration.
+If the owner was renamed at the identity provider, have them sign in online
+before downgrading so authd stores the new provider username. Then replace the
+effective `owner` value with the owner's current provider username (triple-quoted
+with `"""` if it contains `#`, `;`, or a trailing `\`), rather than the old name
+in the binding comment. After switching, confirm that the older broker uses the
+name and the owner can sign in.
 
 (ref::config-home-base-dir)=
 

@@ -137,6 +137,53 @@ func TestPreCheckNormalizesBrokerUsername(t *testing.T) {
 	require.Equal(t, first.Uid, saved.UID, "PAM must complete the reservation made by NSS")
 }
 
+func TestGetUserByProviderUsernameReturnsCanonicalIdentity(t *testing.T) {
+	t.Parallel()
+
+	client, manager := newUserServiceClient(t, "")
+	user := db.UserRow{
+		Name:             "unix-user",
+		UID:              12345,
+		GID:              12345,
+		Dir:              "/home/unix-user",
+		Shell:            "/bin/bash",
+		ProviderUsername: "provider-user@example.com",
+	}
+	groups := []db.GroupRow{
+		{Name: "unix-user", GID: 12345, UGID: "unix-user"},
+		{Name: "staff", GID: 12346, UGID: "staff-id"},
+	}
+	require.NoError(t, userstestutils.DBManager(manager).UpdateUserEntry(user, groups, nil))
+
+	got, err := client.GetUserByName(context.Background(), &authd.GetUserByNameRequest{
+		Name: "PROVIDER-USER@EXAMPLE.COM",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "unix-user", got.GetName(), "lookup by provider username must return the Unix name")
+
+	group, err := client.GetGroupByID(context.Background(), &authd.GetGroupByIDRequest{Id: 12345})
+	require.NoError(t, err)
+	require.Contains(t, group.GetMembers(), "unix-user",
+		"supplementary group membership should use the Unix name")
+	require.NotContains(t, group.GetMembers(), "provider-user@example.com",
+		"provider aliases should not be duplicated in group membership")
+
+	allUsers, err := client.ListUsers(context.Background(), &authd.Empty{})
+	require.NoError(t, err)
+	require.Len(t, allUsers.GetUsers(), 4, "aliases must not duplicate NSS enumeration")
+	var listedNames []string
+	for _, entry := range allUsers.GetUsers() {
+		listedNames = append(listedNames, entry.GetName())
+	}
+	require.Contains(t, listedNames, "unix-user")
+	require.NotContains(t, listedNames, "provider-user@example.com")
+
+	staff, err := client.GetGroupByName(context.Background(), &authd.GetGroupByNameRequest{Name: "staff"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"unix-user"}, staff.GetMembers(),
+		"supplementary group membership must use the Unix username")
+}
+
 //nolint:dupl // This is not a duplicate test
 func TestGetUserByID(t *testing.T) {
 	tests := map[string]struct {
@@ -592,6 +639,101 @@ func TestDeleteUser(t *testing.T) {
 	}
 }
 
+func TestUserMutationsByProviderUsername(t *testing.T) {
+	for _, method := range []string{"LockUser", "UnlockUser", "SetUserID", "SetShell", "SetHomeDir", "DeleteUser"} {
+		t.Run(method, func(t *testing.T) {
+			userslocking.Z_ForTests_OverrideLockingWithCleanup(t)
+
+			client, manager := newUserServiceClient(t, "")
+			database := userstestutils.DBManager(manager)
+			userRow, groups, localGroups, err := database.UserWithGroups("user1@example.com")
+			require.NoError(t, err)
+			userRow.ProviderUsername = "renamed@example.com"
+			require.NoError(t, database.UpdateUserEntry(userRow, groups, localGroups))
+			if method == "UnlockUser" {
+				// UpdateUserEntry preserves the existing lock state, so lock the
+				// user explicitly before testing the unlock.
+				require.NoError(t, database.UpdateLockedFieldForUser(userRow.Name, true))
+				userRow.Locked = true
+				lockedIdentity, err := manager.LoginIdentityByName(userRow.Name)
+				require.NoError(t, err)
+				require.True(t, lockedIdentity.Locked, "Setup: user should be locked")
+			}
+
+			name := strings.ToUpper(userRow.ProviderUsername)
+			ctx := context.Background()
+			switch method {
+			case "LockUser":
+				_, err = client.LockUser(ctx, &authd.LockUserRequest{Name: name})
+				userRow.Locked = true
+			case "UnlockUser":
+				_, err = client.UnlockUser(ctx, &authd.UnlockUserRequest{Name: name})
+				userRow.Locked = false
+			case "SetUserID":
+				_, err = client.SetUserID(ctx, &authd.SetUserIDRequest{Name: name, Id: 5555})
+				userRow.UID = 5555
+			case "SetShell":
+				_, err = client.SetShell(ctx, &authd.SetShellRequest{Name: name, Shell: "/bin/sh"})
+				userRow.Shell = "/bin/sh"
+			case "SetHomeDir":
+				home := filepath.Join(t.TempDir(), "new-home")
+				_, err = client.SetHomeDir(ctx, &authd.SetHomeDirRequest{Name: name, Home: home})
+				userRow.Dir = home
+			case "DeleteUser":
+				_, err = client.DeleteUser(ctx, &authd.DeleteUserRequest{Name: name})
+			}
+			require.NoError(t, err, "mutation should accept a provider alias directly over gRPC")
+
+			got, err := database.UserByName(userRow.Name)
+			if method == "DeleteUser" {
+				require.ErrorIs(t, err, users.NoDataFoundError{})
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, userRow, got, "mutation should update the canonical account")
+		})
+	}
+}
+
+func TestDeleteUserUsesProviderUsernameForBrokerCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name, unixName, alias string
+		wantWarning           bool
+	}{
+		{
+			name: "Report_error_from_provider_username", unixName: "user1@example.com",
+			alias: "delete_error-provider@example.com", wantWarning: true,
+		},
+		{
+			name: "Do_not_also_delete_by_Unix_name", unixName: "delete_error@example.com",
+			alias: "renamed-provider@example.com",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userslocking.Z_ForTests_OverrideLockingWithCleanup(t)
+
+			client, manager := newUserServiceClient(t, "delete-user.db.yaml")
+			database := userstestutils.DBManager(manager)
+			row, groups, localGroups, err := database.UserWithGroups(tc.unixName)
+			require.NoError(t, err)
+			require.Empty(t, row.ProviderID, "Setup: use a v2 account")
+
+			row.ProviderUsername = tc.alias
+			require.NoError(t, database.UpdateUserEntry(row, groups, localGroups))
+
+			resp, err := client.DeleteUser(t.Context(), &authd.DeleteUserRequest{Name: tc.alias})
+			require.NoError(t, err, "DeleteUser must succeed even when broker cleanup fails")
+			if tc.wantWarning {
+				require.Len(t, resp.GetWarnings(), 1, "the broker must receive the provider username")
+			} else {
+				require.Empty(t, resp.GetWarnings(), "the broker must not receive the Unix name too")
+			}
+			_, err = database.UserByID(row.UID)
+			require.ErrorIs(t, err, users.NoDataFoundError{})
+		})
+	}
+}
+
 func TestDeleteGroup(t *testing.T) {
 	tests := map[string]struct {
 		sourceDB string
@@ -668,7 +810,11 @@ func newUserServiceClient(t *testing.T, dbFile string, currentUserNotRoot ...boo
 		<-done
 	})
 
-	conn, err := grpc.NewClient("unix://"+socketPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///authd",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+		}))
 	require.NoError(t, err, "Setup: Could not connect to gRPC server")
 
 	t.Cleanup(func() { _ = conn.Close() }) // We don't care about the error on cleanup

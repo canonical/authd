@@ -63,14 +63,27 @@ func TestAuthorizeDeleteUser(t *testing.T) {
 				lookup = nil
 			}
 
-			dbusErr := authorizeDeleteUser(tc.sender, lookup)
+			dbusErr := authorizeRootCaller(tc.sender, lookup, "DeleteUser")
 			if tc.wantErrorName == "" {
 				require.Nil(t, dbusErr)
 			} else {
 				require.NotNil(t, dbusErr)
 				require.Equal(t, tc.wantErrorName, dbusErr.Name)
 			}
+
 			require.Equal(t, tc.wantLookupCalls, lookupCalls)
 		})
 	}
+}
+
+func TestNewSessionRejectsUntrustedProviderID(t *testing.T) {
+	// An unverified caller is rejected before any bus lookup, so no bus is needed.
+	iface := Interface{service: &Service{}}
+	_, _, dbusErr := iface.NewSession("", "owner", "en", "login", "attacker-id")
+	require.NotNil(t, dbusErr)
+	require.Equal(t, dbusAccessDeniedErrorName, dbusErr.Name)
+	ifaceV4 := InterfaceV4{Interface: &iface}
+	_, _, dbusErr = ifaceV4.NewSession("", "provider-name", "en", "login", "", "owner")
+	require.NotNil(t, dbusErr)
+	require.Equal(t, dbusAccessDeniedErrorName, dbusErr.Name, "even an ID-less Unix-name binding requires root")
 }

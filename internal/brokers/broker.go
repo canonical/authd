@@ -32,10 +32,10 @@ type grantedData struct {
 }
 
 type brokerer interface {
-	NewSession(ctx context.Context, username, lang, mode, providerID string) (sessionID, encryptionKey string, err error)
+	NewSession(ctx context.Context, username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error)
 	GetAuthenticationModes(ctx context.Context, sessionID string, supportedUILayouts []map[string]string) (authenticationModes []map[string]string, err error)
 	SelectAuthenticationMode(ctx context.Context, sessionID, authenticationModeName string) (uiLayoutInfo map[string]string, err error)
-	IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access, data string, err error)
+	IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access, data string, requireProviderID bool, err error)
 	EndSession(ctx context.Context, sessionID string) (err error)
 	CancelIsAuthenticated(ctx context.Context, sessionID string)
 
@@ -108,8 +108,8 @@ func newBroker(ctx context.Context, configFile string, bus *dbus.Conn) (b Broker
 }
 
 // newSession calls the broker corresponding method, expanding sessionID with the broker ID prefix.
-func (b Broker) newSession(ctx context.Context, username, lang, mode, providerID string) (sessionID, encryptionKey string, err error) {
-	sessionID, encryptionKey, err = b.brokerer.NewSession(ctx, username, lang, mode, providerID)
+func (b Broker) newSession(ctx context.Context, username, lang, mode, providerID, unixUsername string) (sessionID, encryptionKey string, err error) {
+	sessionID, encryptionKey, err = b.brokerer.NewSession(ctx, username, lang, mode, providerID, unixUsername)
 	if err != nil {
 		return "", "", err
 	}
@@ -159,8 +159,8 @@ func (b Broker) SelectAuthenticationMode(ctx context.Context, sessionID, authent
 	return b.validateUILayout(sessionID, uiLayoutInfo)
 }
 
-// IsAuthenticated calls the broker corresponding method, stripping broker ID prefix from sessionID.
-func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access string, data string, err error) {
+// IsAuthenticated checks a broker session and reports whether the replying API requires provider IDs for new accounts.
+func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationData string) (access, data string, requireProviderID bool, err error) {
 	sessionID = b.parseSessionID(sessionID)
 
 	// Serialise concurrent IsAuthenticated calls for the same session.
@@ -184,7 +184,7 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 	// monitor ctx in goroutine to call cancel
 	done := make(chan struct{})
 	go func() {
-		access, data, err = b.brokerer.IsAuthenticated(ctx, sessionID, authenticationData)
+		access, data, requireProviderID, err = b.brokerer.IsAuthenticated(ctx, sessionID, authenticationData)
 		close(done)
 	}()
 
@@ -192,10 +192,10 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 	case <-done:
 		if errors.Is(err, context.Canceled) {
 			log.Debugf(ctx, "Authentication for session %s was canceled", sessionID)
-			return auth.Cancelled, "{}", nil
+			return auth.Cancelled, "{}", false, nil
 		}
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 	case <-ctx.Done():
 		log.Warningf(ctx, "Authentication aborted: PAM client disconnected unexpectedly (session %s)", sessionID)
@@ -205,12 +205,12 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Errorf(ctx, "Authentication failed: %v", err)
 		}
-		return auth.Cancelled, "{}", nil
+		return auth.Cancelled, "{}", false, nil
 	}
 
 	// Validate access authentication.
 	if !slices.Contains(auth.Replies, access) {
-		return "", "", fmt.Errorf("invalid broker response: %q", access)
+		return "", "", false, fmt.Errorf("invalid broker response: %q", access)
 	}
 
 	if data == "" {
@@ -221,21 +221,21 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 	case auth.Granted:
 		var rawData map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(data), &rawData); err != nil {
-			return "", "", fmt.Errorf("response returned by the broker is not a valid json: %v\nBroker returned: %v", err, data)
+			return "", "", false, fmt.Errorf("response returned by the broker is not a valid json: %v\nBroker returned: %v", err, data)
 		}
 
 		rawUserInfo, ok := rawData["userinfo"]
 		if !ok {
-			return "", "", fmt.Errorf("missing key %q in returned message, got: %v", "userinfo", data)
+			return "", "", false, fmt.Errorf("missing key %q in returned message, got: %v", "userinfo", data)
 		}
 
 		info, err := unmarshalUserInfo(rawUserInfo)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 
 		if err = validateUserInfo(info); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 
 		var message string
@@ -251,13 +251,13 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 		// shape regardless of whether the broker attached a success message.
 		d, err := json.Marshal(grantedData{UserInfo: info, Message: message})
 		if err != nil {
-			return "", "", fmt.Errorf("can't marshal UserInfo: %v", err)
+			return "", "", false, fmt.Errorf("can't marshal UserInfo: %v", err)
 		}
 		data = string(d)
 
 	case auth.Denied, auth.Retry:
 		if err := requireKey(data, "message"); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 
 	case auth.Next:
@@ -265,16 +265,16 @@ func (b Broker) IsAuthenticated(ctx context.Context, sessionID, authenticationDa
 			break
 		}
 		if err := requireKey(data, "message"); err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 
 	case auth.Cancelled:
 		if data != "{}" {
-			return "", "", fmt.Errorf("access mode %q should not return any data, got: %v", access, data)
+			return "", "", false, fmt.Errorf("access mode %q should not return any data, got: %v", access, data)
 		}
 	}
 
-	return access, data, nil
+	return access, data, requireProviderID, nil
 }
 
 // endSession calls the broker corresponding method, stripping broker ID prefix from sessionID.

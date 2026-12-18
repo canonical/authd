@@ -193,27 +193,6 @@ func handleUsersToLocalGroupsUpdate(db queryable, uid uint32, localGroups []stri
 	return nil
 }
 
-// UpdateBrokerForUser updates the last broker the user successfully authenticated with.
-func (m *Manager) UpdateBrokerForUser(username, brokerID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	query := `UPDATE users SET broker_id = ? WHERE name = ?`
-	res, err := m.db.Exec(query, brokerID, username)
-	if err != nil {
-		return fmt.Errorf("failed to update broker for user: %w", err)
-	}
-	rowsAffected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return NewUserNotFoundError(username)
-	}
-
-	return nil
-}
-
 // UpdateLockedFieldForUser sets the "locked" field of a user record.
 func (m *Manager) UpdateLockedFieldForUser(username string, locked bool) error {
 	m.mu.Lock()
@@ -360,7 +339,7 @@ func (m *Manager) SetGroupID(groupName string, newGID uint32) ([]UserRow, error)
 	oldGID := oldGroup.GID
 
 	// Get the list of users whose primary group is the old GID
-	query := `SELECT name, uid, gid, gecos, dir, shell, broker_id, locked, provider_id FROM users WHERE gid = ?`
+	query := fmt.Sprintf(`SELECT %s FROM users WHERE gid = ?`, userColumns)
 	rows, err := tx.Query(query, oldGID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get users with old group as primary group: %w", err)
@@ -370,7 +349,7 @@ func (m *Manager) SetGroupID(groupName string, newGID uint32) ([]UserRow, error)
 	var users []UserRow
 	for rows.Next() {
 		var u UserRow
-		err := rows.Scan(&u.Name, &u.UID, &u.GID, &u.Gecos, &u.Dir, &u.Shell, &u.BrokerID, &u.Locked, &u.ProviderID)
+		err := u.scan(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan error: %w", err)
 		}
