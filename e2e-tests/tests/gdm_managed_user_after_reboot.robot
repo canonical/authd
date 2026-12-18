@@ -42,7 +42,18 @@ Get User Display Name
 
 Reboot To GDM Login Screen
     Run Keyword And Ignore Error    SSH.Execute    systemctl reboot
+    # The old greeter stays until shutdown, so wait for it to disappear.
+    # Do not use SSH: NSS lookups could start authd and hide the ordering failure.
+    Wait Until Keyword Succeeds    20 sec    1 sec    Login Screen Should Be Gone
     Wait Until GDM Login Screen Ready
+
+Login Screen Should Be Gone
+    ${matches} =    Find Text    Not listed
+    Should Be Empty    ${matches}    The old GDM login screen is still visible
+    # Check twice so a blank frame does not count as the reboot.
+    Sleep    2
+    ${matches} =    Find Text    Not listed
+    Should Be Empty    ${matches}    The old GDM login screen is still visible
 
 Check User Is Listed In GDM
     [Arguments]    ${display_name}
