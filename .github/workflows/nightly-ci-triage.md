@@ -50,7 +50,8 @@ safe-outputs:
             .type != "update_issue" or
             ((.operation // "append") == "append" and
              (has("status") or has("state") or has("title") or
-              has("labels") or has("assignees") or has("milestone") | not)))
+              has("labels") or has("assignees") or has("milestone") or
+              has("artifacts") | not)))
         ' "$GH_AW_AGENT_OUTPUT" > /dev/null; then
           echo "::error::Only append issue body updates are allowed"
           exit 1
@@ -86,6 +87,7 @@ safe-outputs:
         mv "$GH_AW_AGENT_OUTPUT.ordered" "$GH_AW_AGENT_OUTPUT"
   create-issue:
     max: 20
+    max-issue-artifacts: 0
     require-temporary-id: true
     deduplicate-by-title: false
   set-issue-type:
@@ -95,6 +97,7 @@ safe-outputs:
   update-issue:
     target: "*"
     body: true
+    max-issue-artifacts: 0
     max: 50
   create-pull-request:
     github-token-for-extra-empty-commit: none

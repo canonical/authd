@@ -25,18 +25,61 @@ const timeline = new AsyncFunction(
   `const {issue_number, page} = inputs;\n${readScript(4)}`,
 );
 
+function readCacheSaveJob() {
+  const lock = readFileSync(
+    new URL("../workflows/issue-backlog-cleanup.lock.yml", import.meta.url),
+    "utf8",
+  );
+  // Match gh-aw's generated job and step blocks without relying on their names.
+  const jobs = lock.split(/^jobs:\n/m)[1].split(/(?=^  [\w-]+:\s*$)/m);
+  const saves = jobs.flatMap((job) =>
+    job.split(/(?=^      - )/m)
+      .filter((step) =>
+        /^        uses: actions\/cache\/save@/m.test(step) &&
+        /^          path: \/tmp\/gh-aw\/cache-memory$/m.test(step))
+      .map((step) => ({
+        name: job.match(/^    name: (.+)$/m)?.[1] ??
+          job.match(/^  ([\w-]+):$/m)?.[1],
+        conclusion: "success",
+        steps: [{
+          name: step.match(/^      - name: (.+)$/m)?.[1],
+          conclusion: "success",
+        }],
+      })),
+  );
+  assert.equal(saves.length, 1, "Expected one cache-memory save in the workflow lock");
+  assert.ok(saves[0].name && saves[0].steps[0].name, "Missing cache-save job or step name");
+  return saves[0];
+}
+
+const savedCache = readCacheSaveJob();
+
+function run(id, created_at, overrides = {}) {
+  return {
+    id,
+    created_at,
+    event: "schedule",
+    head_branch: "main",
+    conclusion: "success",
+    ...overrides,
+  };
+}
+
 async function findWindow(pages, jobs = {}) {
   const outputs = {};
   const checkedRuns = [];
   const github = {
-    rest: { actions: {} },
+    rest: { actions: { listWorkflowRuns: Symbol("listWorkflowRuns") } },
     paginate: Object.assign(
       async (_, { run_id }) => {
         checkedRuns.push(run_id);
         return jobs[run_id] || [];
       },
       {
-        iterator: async function* () {
+        iterator: async function* (endpoint, { status, branch }) {
+          assert.equal(endpoint, github.rest.actions.listWorkflowRuns);
+          assert.equal(status, undefined, "Replay must include failed runs");
+          assert.equal(branch, undefined, "Branch filtering would cap the results");
           for (const data of pages) yield { data };
         },
       },
@@ -69,28 +112,80 @@ test("empty normalized pages use the first-run window", async () => {
 });
 
 test("pagination skips ineligible runs and agents that did not succeed", async () => {
-  const run = (id, event, created_at) => ({ id, event, created_at });
   const { outputs, checkedRuns } = await findWindow(
     [
       [
-        run(100, "schedule", "2026-10-20T05:00:00Z"),
-        run(99, "schedule", "2026-10-23T05:00:00Z"),
-        run(98, "push", "2026-10-21T05:00:00Z"),
-        run(96, "schedule", "2026-10-20T05:00:00Z"),
-        run(97, "workflow_dispatch", "2026-10-21T05:00:00Z"),
+        run(100, "2026-10-20T05:00:00Z"),
+        run(99, "2026-10-23T05:00:00Z"),
+        run(98, "2026-10-21T05:00:00Z", { event: "push" }),
+        run(96, "2026-10-20T05:00:00Z"),
+        run(97, "2026-10-21T05:00:00Z", { event: "workflow_dispatch" }),
       ],
-      [run(95, "schedule", "2026-10-19T05:00:00Z")],
-      [run(94, "schedule", "2026-10-18T05:00:00Z")],
+      [run(95, "2026-10-19T05:00:00Z")],
+      [run(94, "2026-10-18T05:00:00Z")],
     ],
     {
       97: [{ name: "agent", conclusion: "skipped" }],
       96: [{ name: "agent", conclusion: "failure" }],
-      95: [{ name: "agent", conclusion: "success" }],
-      94: [{ name: "agent", conclusion: "success" }],
+      95: [{ name: "agent", conclusion: "success" }, savedCache],
+      94: [{ name: "agent", conclusion: "success" }, savedCache],
     },
   );
   assert.deepEqual(checkedRuns, [97, 96, 95]);
   assert.equal(outputs.since, "2026-10-19T04:00:00.000Z");
+});
+
+test("without a checkpoint, replay from before the earliest eligible run", async () => {
+  const { outputs, checkedRuns } = await findWindow(
+    [
+      [run(99, "2026-10-21T05:00:00Z")],
+      [
+        run(98, "2026-10-18T05:00:00Z", { conclusion: "failure" }),
+        run(97, "2026-10-17T05:00:00Z", { head_branch: "feature" }),
+        run(96, "2026-10-16T05:00:00Z", { event: "push" }),
+      ],
+    ],
+    { 99: [{ name: "agent", conclusion: "success" }] },
+  );
+  assert.deepEqual(checkedRuns, [99]);
+  assert.equal(outputs.since, "2026-10-17T05:00:00.000Z");
+  assert.equal(outputs.until, "2026-10-22T05:00:00.000Z");
+});
+
+test("checkpoints require a successful cache-save step", async (t) => {
+  const cases = {
+    "missing cache job": [],
+    "skipped cache job": [{ ...savedCache, conclusion: "skipped" }],
+    "failed cache job": [{ ...savedCache, conclusion: "failure" }],
+    "missing steps": [{ ...savedCache, steps: undefined }],
+    "missing save step": [{ ...savedCache, steps: [] }],
+    "other successful step": [{
+      ...savedCache,
+      steps: [{ name: "Setup Scripts", conclusion: "success" }],
+    }],
+  };
+  for (const conclusion of ["skipped", "failure", "cancelled", null]) {
+    cases[`${conclusion} save step`] = [{
+      ...savedCache,
+      steps: [{ ...savedCache.steps[0], conclusion }],
+    }];
+  }
+  for (const [name, cacheJobs] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const { outputs, checkedRuns } = await findWindow(
+        [[
+          run(99, "2026-10-21T05:00:00Z"),
+          run(98, "2026-10-19T05:00:00Z"),
+        ]],
+        {
+          99: [{ name: "agent", conclusion: "success" }, ...cacheJobs],
+          98: [{ name: "agent", conclusion: "success" }, savedCache],
+        },
+      );
+      assert.deepEqual(checkedRuns, [99, 98]);
+      assert.equal(outputs.since, "2026-10-19T04:00:00.000Z");
+    });
+  }
 });
 
 test("timeline requests stay read-only and repository-scoped across pages", async () => {
