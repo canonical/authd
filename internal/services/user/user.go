@@ -239,6 +239,33 @@ func (s Service) SetUserID(ctx context.Context, req *authd.SetUserIDRequest) (*a
 	}, nil
 }
 
+// SetUserName renames a user's Unix account without moving its home directory.
+func (s Service) SetUserName(ctx context.Context, req *authd.SetUserNameRequest) (*authd.SetUserNameResponse, error) {
+	if err := s.permissionManager.CheckRequestIsFromRoot(ctx); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+
+	if req.GetOldName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "old username is empty")
+	}
+	if req.GetNewName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "new username is empty")
+	}
+
+	resp, err := s.userManager.SetUserName(req.GetOldName(), req.GetNewName())
+	if err != nil {
+		log.Errorf(ctx, "SetUserName: %v", err)
+		return nil, grpcError(err)
+	}
+
+	return &authd.SetUserNameResponse{
+		OldName:             resp.OldName,
+		NewName:             resp.NewName,
+		PrivateGroupRenamed: resp.PrivateGroupRenamed,
+		Warnings:            resp.Warnings,
+	}, nil
+}
+
 // SetGroupID sets the GID of a group.
 func (s Service) SetGroupID(ctx context.Context, req *authd.SetGroupIDRequest) (*authd.SetGroupIDResponse, error) {
 	if err := s.permissionManager.CheckRequestIsFromRoot(ctx); err != nil {

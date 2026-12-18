@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
     broker_id   TEXT DEFAULT "",
     locked      BOOLEAN DEFAULT FALSE,
     provider_id TEXT DEFAULT "", -- Stable provider identifier; uniqueness per broker is enforced by the partial index below
-    provider_username TEXT NOT NULL DEFAULT '' -- Provider login name; non-empty values are globally unique by the index below
+    provider_username TEXT NOT NULL DEFAULT '', -- Provider login name; non-empty values are globally unique by the index below
+    name_is_local_override BOOLEAN NOT NULL DEFAULT FALSE -- Whether the administrator chose the Unix username
 );
 CREATE UNIQUE INDEX "idx_user_name" ON users ("name");
 CREATE UNIQUE INDEX "idx_user_broker_provider_id" ON users ("broker_id", "provider_id") WHERE broker_id != "" AND provider_id != "";

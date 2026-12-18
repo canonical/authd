@@ -110,7 +110,13 @@ dedicated command-line tool for user management. [Read the `authctl` CLI
 reference](reference::cli).
 
 `authctl` supports operations including locking users, deleting users, and
-modifying user home directories.
+modifying user home directories. An administrator can use
+[`authctl user set-name`](../reference/cli/authctl_user_set-name.md) to rename
+an existing Unix account without moving its home directory. Its provider
+username is still used to contact the identity provider, but after a manual
+rename the user must sign in with the new Unix name. Do not downgrade authd
+past this release after renaming accounts, as older versions ignore the local
+override flag and expose the retired provider username as a login alias again.
 
 Group membership and privileges are managed through the identity provider, as
 described in the [group and privilege management guide](reference::group-management).

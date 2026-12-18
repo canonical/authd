@@ -539,7 +539,7 @@ func TestMigrationAddProviderUsernameColumnFromYAML(t *testing.T) {
 	var version int
 	err = rawDB.QueryRow(`SELECT version FROM schema_version`).Scan(&version)
 	require.NoError(t, err)
-	require.Equal(t, 4, version, "migration should update the schema version")
+	require.GreaterOrEqual(t, version, 4, "migration should advance the schema version to at least v4")
 }
 
 func TestMigrationAddProviderUsernameColumnIsRetrySafe(t *testing.T) {
@@ -654,6 +654,15 @@ func TestProviderUsernameIndexAllowsLegacyInserts(t *testing.T) {
 			_, err = rawDB.Exec(`INSERT INTO users (name, uid, gid, provider_username)
 				VALUES ('duplicate-user', 6666, 6666, 'shared-provider-name')`)
 			require.ErrorContains(t, err, "UNIQUE constraint failed: users.provider_username")
+
+			m, err = db.New(dbDir)
+			require.NoError(t, err)
+			defer m.Close()
+			for _, name := range []string{"legacy-user-1", "legacy-user-2"} {
+				got, err := m.UserByName(name)
+				require.NoError(t, err)
+				require.False(t, got.NameIsLocalOverride, "legacy inserts must not enable the override")
+			}
 		})
 	}
 }
@@ -682,6 +691,43 @@ func TestMigrationAddProviderIDColumnIsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, want, got, "Re-running migrations should not change the database")
+}
+
+func TestMigrationAddNameIsLocalOverrideColumn(t *testing.T) {
+	m := initDB(t, "one_user_with_private_group_and_local_groups")
+	dbPath := m.Path()
+	require.NoError(t, m.Close())
+
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	defer rawDB.Close()
+
+	// Prepare the v4 layout with its existing provider alias.
+	_, err = rawDB.Exec(`ALTER TABLE users DROP COLUMN name_is_local_override;
+		UPDATE schema_version SET version = 4`)
+	require.NoError(t, err)
+
+	migrated, err := db.New(filepath.Dir(dbPath))
+	require.NoError(t, err)
+	defer migrated.Close()
+	u, err := migrated.UserByLoginName("user1@example.com")
+	require.NoError(t, err)
+	require.Equal(t, "user1", u.Name)
+	require.False(t, u.NameIsLocalOverride)
+	require.NoError(t, migrated.SetUserName(u.Name, "renamed", true, true))
+	beforeRetry, err := db.Z_ForTests_DumpNormalizedYAML(migrated)
+	require.NoError(t, err)
+	require.NoError(t, migrated.Close())
+
+	// The schema change can commit before the version is written.
+	_, err = rawDB.Exec(`UPDATE schema_version SET version = 4`)
+	require.NoError(t, err)
+	retried, err := db.New(filepath.Dir(dbPath))
+	require.NoError(t, err)
+	defer retried.Close()
+	afterRetry, err := db.Z_ForTests_DumpNormalizedYAML(retried)
+	require.NoError(t, err)
+	require.Equal(t, beforeRetry, afterRetry)
 }
 
 func TestUserByLoginName(t *testing.T) {
@@ -718,6 +764,10 @@ func TestUserByLoginName(t *testing.T) {
 	got, err = m.UserByLoginName("provider-user@example.com")
 	require.NoError(t, err, "an exact Unix-name match must take precedence over a provider username")
 	require.Equal(t, uint32(2222), got.UID)
+
+	got, err = m.UserByNameOrProviderUsername("provider-user@example.com")
+	require.NoError(t, err)
+	require.Equal(t, uint32(2222), got.UID, "internal identity resolution must also prefer exact names")
 }
 
 func TestEmptyProviderIdentitiesDoNotMatchUsers(t *testing.T) {
@@ -1432,6 +1482,134 @@ func TestSetHomeDir(t *testing.T) {
 			golden.CheckOrUpdate(t, dbContent)
 		})
 	}
+}
+
+func TestSetUserName(t *testing.T) {
+	t.Parallel()
+
+	m := initDB(t, "one_user_with_private_group_and_local_groups")
+	oldUser, err := m.UserByName("user1")
+	require.NoError(t, err)
+	oldGroup, err := m.GroupWithMembersByName(oldUser.ProviderUsername)
+	require.NoError(t, err)
+
+	before, err := db.Z_ForTests_DumpNormalizedYAML(m)
+	require.NoError(t, err)
+
+	require.NoError(t, m.SetUserName(oldUser.Name, "renamed", true, true))
+
+	got, err := m.UserByLoginName("renamed")
+	require.NoError(t, err)
+	want := oldUser
+	want.Name = "renamed"
+	want.NameIsLocalOverride = true
+	require.Equal(t, want, got, "renaming must leave provider identity, IDs and home untouched")
+
+	_, err = m.UserByLoginName(oldUser.ProviderUsername)
+	require.ErrorIs(t, err, db.NoDataFoundError{})
+	got, err = m.UserByNameOrProviderUsername(oldUser.ProviderUsername)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "the hidden alias must still identify the account internally")
+	_, err = m.GroupByLoginName(oldUser.ProviderUsername)
+	require.ErrorIs(t, err, db.NoDataFoundError{})
+	_, err = m.GroupWithMembersByName(oldUser.ProviderUsername)
+	require.ErrorIs(t, err, db.NoDataFoundError{})
+
+	group, err := m.GroupWithMembersByName("renamed")
+	require.NoError(t, err)
+	require.Equal(t, db.NewGroupRow("renamed", oldGroup.GID, "renamed"), group.GroupRow)
+	require.Equal(t, []string{"renamed"}, group.Users)
+	localGroups, err := m.UserLocalGroups(got.UID)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"localgroup1", "localgroup2"}, localGroups)
+
+	require.NoError(t, m.SetUserName("renamed", oldUser.Name, oldUser.NameIsLocalOverride, true))
+	rolledBack, err := db.Z_ForTests_DumpNormalizedYAML(m)
+	require.NoError(t, err)
+	require.Equal(t, before, rolledBack, "undoing a rename must restore the original name, group and override flag")
+
+	// Updating an account after a broker login cannot clear its local override.
+	require.NoError(t, m.SetUserName(oldUser.Name, "renamed", true, true))
+	updated := db.NewUserRow(want.Name, want.UID, want.GID, "New gecos", want.Dir, want.Shell, want.BrokerID, want.ProviderID, "")
+	require.NoError(t, m.UpdateUserEntry(updated, []db.GroupRow{group.GroupRow}, localGroups))
+	got, err = m.UserByProviderID(want.BrokerID, want.ProviderID)
+	require.NoError(t, err)
+	want.Gecos = updated.Gecos
+	require.Equal(t, want, got)
+}
+
+func TestSetUserNameKeepsNonPrivatePrimaryGroups(t *testing.T) {
+	t.Parallel()
+
+	m := initDB(t, "one_user_with_private_group_and_local_groups")
+
+	// A same-name primary group with a different UGID is not a private group.
+	_, err := m.GroupByLoginName("user2@example.com")
+	require.ErrorIs(t, err, db.NoDataFoundError{})
+	group, err := m.GroupWithMembersByName("user2")
+	require.NoError(t, err)
+	require.NoError(t, m.SetUserName("user2", "renamed", true, false))
+	got, err := m.GroupWithMembersByName("user2")
+	require.NoError(t, err)
+	require.Equal(t, group.GroupRow, got.GroupRow)
+	require.Equal(t, []string{"renamed"}, got.Users)
+
+	// A missing primary group row does not stop the rename.
+	require.NoError(t, m.SetUserName("user3", "no-private-group", true, false))
+	_, err = m.UserByName("no-private-group")
+	require.NoError(t, err)
+}
+
+func TestSetUserNameConflictsLeaveDatabaseUnchanged(t *testing.T) {
+	t.Parallel()
+
+	m := initDB(t, "one_user_with_private_group_and_local_groups")
+	require.NoError(t, m.SetUserName("user2", "other-user", true, false))
+	before, err := db.Z_ForTests_DumpNormalizedYAML(m)
+	require.NoError(t, err)
+
+	_, err = m.UserByLoginName("user2@example.com")
+	require.ErrorIs(t, err, db.NoDataFoundError{}, "only the internal lookup can see this alias")
+
+	for _, tc := range []struct {
+		name string
+		err  string
+	}{
+		{"other-user", `username "other-user" already in use`},
+		{"user2@example.com", `username "user2@example.com" already in use`},
+		{"sharedgroup", `group "sharedgroup" already in use`},
+		{"sharedgroup-id", `group "sharedgroup-id" already in use`},
+	} {
+		require.ErrorContains(t, m.SetUserName("user1", tc.name, true, true), tc.err, "rename to %q", tc.name)
+		after, err := db.Z_ForTests_DumpNormalizedYAML(m)
+		require.NoError(t, err)
+		require.Equal(t, before, after, "rename to %q", tc.name)
+	}
+	require.ErrorIs(t, m.SetUserName("missing", "new-name", true, true), db.NoDataFoundError{})
+}
+
+func TestSetUserNameRollsBackIfLegacyGroupUGIDChanges(t *testing.T) {
+	t.Parallel()
+
+	dbDir := t.TempDir()
+	dump := filepath.Join("testdata", "TestLoadSchemaV2WithIntUGID", "one_user_and_group_v2.sql")
+	require.NoError(t, db.Z_ForTests_CreateDBFromDump(dump, dbDir))
+	m, err := db.New(dbDir)
+	require.NoError(t, err)
+	defer m.Close()
+
+	u := db.NewUserRow("private", 2222, 22222, "", "", "", "", "", "private")
+	g := db.NewGroupRow(u.Name, u.GID, u.Name)
+	require.NoError(t, m.UpdateUserEntry(u, []db.GroupRow{g}, nil))
+
+	require.ErrorContains(t, m.SetUserName(u.Name, "0001", true, true), "cannot be stored as a private group")
+	gotUser, err := m.UserByName(u.Name)
+
+	require.NoError(t, err)
+	require.Equal(t, u, gotUser)
+	gotGroup, err := m.GroupByID(g.GID)
+	require.NoError(t, err)
+	require.Equal(t, g, gotGroup)
 }
 
 func TestRemoveDb(t *testing.T) {

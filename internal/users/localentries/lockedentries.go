@@ -17,11 +17,14 @@ import (
 )
 
 const (
-	// GroupFile is the default local passwd file.
+	// passwdFile is the default local passwd file.
 	passwdFile = "/etc/passwd"
 
 	// GroupFile is the default local group file.
 	GroupFile = "/etc/group"
+
+	// gshadowFile is the default local shadow group file.
+	gshadowFile = "/etc/gshadow"
 )
 
 type options struct {
@@ -36,10 +39,21 @@ type options struct {
 	// [GroupFile], but can be overwritten in tests.
 	outputGroupPath string
 
+	// inputGshadowPath is the path used to read the gshadow file. Defaults to
+	// [gshadowFile], but can be overwritten in tests.
+	inputGshadowPath string
+	// outputGshadowPath is the path used to write the gshadow file. Defaults to
+	// [gshadowFile], but can be overwritten in tests.
+	outputGshadowPath string
+
 	// These are the lock and unlock functions to be used that can be overridden
 	// for testing purposes.
 	writeLockFunc   func() error
 	writeUnlockFunc func() error
+
+	// afterFileReplace is called after a local file is replaced and before its
+	// parent directory is synced. Tests use it to inject a one-shot failure.
+	afterFileReplace func(path string) error
 
 	// userDBLocked is the userDBLocked instance to use and that can be
 	// replaced for testing purposes.
@@ -51,9 +65,11 @@ var defaultOptions = options{
 	// no test options are provided.
 	userDBLocked: &UserDBLocked{},
 
-	inputPasswdPath: passwdFile,
-	inputGroupPath:  GroupFile,
-	outputGroupPath: GroupFile,
+	inputPasswdPath:   passwdFile,
+	inputGroupPath:    GroupFile,
+	outputGroupPath:   GroupFile,
+	inputGshadowPath:  gshadowFile,
+	outputGshadowPath: gshadowFile,
 
 	writeLockFunc:   userslocking.WriteLock,
 	writeUnlockFunc: userslocking.WriteUnlock,
@@ -255,6 +271,16 @@ func (l *UserDBLocked) updateLocalGroupEntriesCache(entries []types.GroupEntry) 
 	l.localGroupEntries = types.DeepCopyGroupEntries(entries)
 }
 
+func (l *UserDBLocked) invalidateLocalGroupEntriesCache() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.mustBeLocked()
+
+	l.localGroupEntries = nil
+	l.localGroupInvalidEntries = nil
+}
+
 // lockGroupFile locks the read/write operation on the group file and returns
 // an unlock function.
 func (l *UserDBLocked) lockGroupFile() (unlock func()) {
@@ -354,6 +380,73 @@ func (l *UserDBLocked) IsUniqueUID(uid uint32) (unique bool, err error) {
 	// Also check if there is a group with the same ID, because the UID is
 	// also used as the GID of the user private group.
 	return l.IsUniqueGID(uid)
+}
+
+// RenameUserInGroups replaces the Unix name and any visible provider alias
+// together. If updating /etc/gshadow fails, /etc/group is restored.
+func (l *UserDBLocked) RenameUserInGroups(oldName, providerAlias, newName string) (err error) {
+	displayName := oldName
+	if displayName == "" {
+		displayName = providerAlias
+	}
+	defer decorate.OnError(&err, "could not rename user %q to %q in local groups", displayName, newName)
+
+	unlock := l.lockGroupFile()
+	defer unlock()
+
+	var oldNames []string
+	if oldName != "" && oldName != newName {
+		oldNames = append(oldNames, oldName)
+	}
+	if providerAlias != "" && providerAlias != newName && providerAlias != oldName {
+		oldNames = append(oldNames, providerAlias)
+	}
+	if len(oldNames) == 0 {
+		return nil
+	}
+
+	groups, err := l.GetLocalGroupEntries()
+	if err != nil {
+		return err
+	}
+
+	var updated []types.GroupEntry
+	for i, group := range groups {
+		members := replaceMemberName(group.Users, oldNames, newName)
+		if members == nil {
+			continue
+		}
+		if updated == nil {
+			// Leave the cache intact until the file write succeeds.
+			updated = slices.Clone(groups)
+		}
+		updated[i].Users = members
+	}
+
+	gshadowContent, gshadowInfo, gshadowChanged, err := prepareGshadowRename(l.options.inputGshadowPath, oldNames, newName)
+	if err != nil {
+		return err
+	}
+
+	var groupSnapshot *fileSnapshot
+	if updated != nil {
+		groupSnapshot, err = saveLocalGroupsWithSnapshot(l, updated)
+		if err != nil {
+			return err
+		}
+	}
+
+	if !gshadowChanged {
+		return nil
+	}
+
+	if err := l.saveGshadow(l.options.inputGshadowPath, l.options.outputGshadowPath, gshadowContent, gshadowInfo); err != nil {
+		if groupSnapshot != nil {
+			return l.restoreLocalGroupsSnapshot(groupSnapshot, groups, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // IsUniqueGID returns if a user exists for the given UID.
