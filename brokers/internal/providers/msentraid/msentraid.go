@@ -67,8 +67,9 @@ type Provider struct {
 
 	// graphClientSecret, when non-empty, enables the app-only (client credentials)
 	// path for group lookups. The secret belongs to the same client_id configured
-	// in [oidc]; the app must have the GroupMember.Read.All *Application* permission
-	// admin-consented in Entra. Populated by SetGraphClientSecret after parsing config.
+	// in [oidc]; the app must have the GroupMember.Read.All and User.Read.All
+	// *Application* permissions admin-consented in Entra. Populated by
+	// SetGraphClientSecret after parsing config.
 	graphClientSecret string
 
 	// Used as the token scopes of the access token for the Microsoft Graph API in tests.
@@ -214,7 +215,8 @@ func (p *Provider) UserInfoFromAccessToken(accessToken string) (info.User, error
 //     cannot be exchanged for a Graph-scoped delegated token for our OIDC app
 //     (the FOCI scope wall — see below), so we fall back to an
 //     application-level token. It requires the app registration to hold the
-//     GroupMember.Read.All *Application* permission with tenant admin consent.
+//     GroupMember.Read.All and User.Read.All *Application* permissions with
+//     tenant admin consent.
 //     Trade-off: an app-only token reflects the directory's group membership,
 //     not the user's delegated session, so a per-user session revocation is not
 //     observed at this step (the MFA challenge itself is the live per-user
@@ -787,7 +789,8 @@ func getSecurityGroups(client *msgraphsdk.GraphServiceClient) ([]msgraphmodels.G
 
 // getSecurityGroupsByUserID fetches security groups for a specific user OID using
 // the application-permission endpoint /users/{id}/transitiveMemberOf/microsoft.graph.group.
-// This requires GroupMember.Read.All Application permission and an app-only token.
+// This requires the GroupMember.Read.All and User.Read.All Application permissions
+// and an app-only token: the user-scoped route needs a user-read role.
 func getSecurityGroupsByUserID(client *msgraphsdk.GraphServiceClient, userID string) ([]msgraphmodels.Groupable, error) {
 	requestBuilder := client.Users().ByUserId(userID).TransitiveMemberOf().GraphGroup()
 	return collectSecurityGroups(fmt.Sprintf(" for user %s", userID), func(nextLink string) ([]msgraphmodels.Groupable, *string, error) {
