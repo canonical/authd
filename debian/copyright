@@ -101,7 +101,7 @@ Copyright: 2013 Lucas Beyer
 License: Expat
 
 Files: vendor/github.com/mattn/*
-Copyright: 2014-2022 Yasuhiro Matsumoto <mattn.jp@gmail.com>
+Copyright: 2014-2026 Yasuhiro Matsumoto <mattn.jp@gmail.com>
 License: Expat
 
 Files: vendor/github.com/mattn/go-sqlite3/convert.go
