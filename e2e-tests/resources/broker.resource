@@ -337,6 +337,11 @@ Enter Entra ID Password And MFA
     ${previous_totp_code} =    Set Variable    ${EMPTY}
     FOR    ${attempt}    IN RANGE    3
         ${rejections_before} =    Count Entra TOTP Rejections
+        # Log the VM clock, to tell a clock skew from an invalid code. This
+        # must not fail the test.
+        ${status}    ${vm_time} =    Run Keyword And Ignore Error
+        ...    SSH.Execute    date -u +%s.%N
+        Log    VM epoch time: ${vm_time} (${status})
         ${totp_code} =    TOTP.Generate Totp Code    ${previous_totp_code}
         Hid.Type String    ${totp_code}
         Hid.Keys Combo    Return
