@@ -2084,7 +2084,7 @@ func (b *Broker) entraMFACodeAuth(ctx context.Context, session *session, code st
 			// submission reuses it. AuthRetry stays on the entra_mfa_code mode
 			// and is capped by maxAuthAttempts, so repeated wrong codes still
 			// end in denial.
-			log.Noticef(context.Background(), "Incorrect MFA code for user %q, re-prompting", session.username)
+			log.Noticef(context.Background(), "Incorrect MFA code for user %q, re-prompting: %v", session.username, err)
 			return AuthRetry, errorMessage{Message: "Incorrect or expired code. Please try again."}
 		}
 		log.Noticef(context.Background(), "MFA code verification failed for user %q: %v", session.username, err)
